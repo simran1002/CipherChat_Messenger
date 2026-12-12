@@ -225,6 +225,7 @@ jobs:
         run: |
           docker compose -f docker-compose.yml config -q
           docker compose -f docker-compose.yml -f docker-compose.scale.yml config -q
+          docker compose -f docker-compose.yml -f docker-compose.ai.yml config -q
 
   # ── 5. Container images: build → scan → push (push only on main) ────────────
   images:

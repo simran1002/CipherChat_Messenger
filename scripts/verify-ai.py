@@ -20,6 +20,11 @@ import urllib.error
 import urllib.request
 import uuid
 
+# Answers contain accented letters; a console or a redirect with a narrower encoding must not crash or mangle the run.
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+
 BASE = os.environ.get("BASE_URL", "http://localhost:8080").rstrip("/")
 PASSWORD = "correct horse battery staple"
 TIMEOUT = int(os.environ.get("AI_VERIFY_TIMEOUT", "240"))
