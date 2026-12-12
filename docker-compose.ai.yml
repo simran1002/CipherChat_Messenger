@@ -1,0 +1,88 @@
+# Self-hosted language models for the AI features (docs/AI_PLATFORM.md):
+#
+#   docker compose -f docker-compose.yml -f docker-compose.ai.yml up --build
+#
+# Adds two llama.cpp servers that speak the chat-completions and embeddings HTTP API, and points the backend at
+# them. Nothing leaves the host: the weights are fetched once from Hugging Face into the models volume, and every
+# prompt stays on this Compose network. CPU-only by default (about 18 tokens/s on a laptop); swap the image tag
+# for a GPU build to go faster, or set AI_CHAT_GGUF to a larger model.
+#
+# AI_MODELS_DIR may point at a host directory (for example a larger disk) to keep the weights outside Docker's
+# own storage; by default they live in a named volume.
+
+services:
+  llm:
+    image: ghcr.io/ggml-org/llama.cpp:server
+    restart: unless-stopped
+    command:
+      - -hf
+      - ${AI_CHAT_GGUF:-Qwen/Qwen2.5-1.5B-Instruct-GGUF:Q4_K_M}            # Apache-2.0, about 1.1 GB
+      - --jinja                                # the model's own chat template: required for tool calling
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - -c
+      - "16384"                                # shared by the parallel slots: 8192 tokens per request
+      - --parallel
+      - "2"
+      - -t
+      - "${AI_THREADS:-6}"
+    environment:
+      LLAMA_CACHE: /models
+    volumes:
+      - ${AI_MODELS_DIR:-llm-models}:/models
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 90                              # the first start downloads the weights
+      start_period: 30s
+
+  embedder:
+    image: ghcr.io/ggml-org/llama.cpp:server
+    restart: unless-stopped
+    command:
+      - -hf
+      - ${AI_EMBEDDING_GGUF:-CompendiumLabs/bge-small-en-v1.5-gguf:Q8_0}   # MIT, 384 dimensions, about 37 MB
+      - --embeddings
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - -c
+      - "2048"                                 # four slots of 512 tokens, the model's own limit
+      - --parallel
+      - "4"
+      - -t
+      - "4"
+    environment:
+      LLAMA_CACHE: /models
+    volumes:
+      - ${AI_MODELS_DIR:-llm-models}:/models
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 60
+      start_period: 15s
+
+  backend:
+    depends_on:
+      llm:
+        condition: service_healthy
+      embedder:
+        condition: service_healthy
+    environment:
+      AI_BASE_URL: http://llm:8080
+      AI_MODEL: ${AI_MODEL:-qwen2.5-1.5b-instruct}
+      AI_EMBEDDING_BASE_URL: http://embedder:8080
+      AI_EMBEDDING_MODEL: ${AI_EMBEDDING_MODEL:-bge-small-en-v1.5}
+      # Both belong to the embedding model: its instruction for search queries, and the similarity below which
+      # a message is not related to a question at all. Change them together with the model.
+      AI_EMBEDDING_QUERY_PREFIX: "${AI_EMBEDDING_QUERY_PREFIX:-Represent this sentence for searching relevant passages:}"
+      AI_EMBEDDING_MIN_SIMILARITY: ${AI_EMBEDDING_MIN_SIMILARITY:-0.52}
+      AI_REQUEST_TIMEOUT: ${AI_REQUEST_TIMEOUT:-PT180S}                    # a CPU model reads a long prompt slowly
+
+volumes:
+  llm-models:

@@ -1,13 +1,15 @@
 # Full local stack: PostgreSQL + Redis + Kafka (KRaft) + Spring Boot backend + nginx-served frontend.
 #   docker compose up --build
 #   docker compose --profile s3 up --build      # adds MinIO and switches uploads to the S3 driver
+#   docker compose -f docker-compose.yml -f docker-compose.ai.yml up --build   # adds self-hosted language models
 # Every service has a health check; the backend waits for its dependencies to be *healthy*,
 # not merely started, so a first boot never races Flyway against a Postgres still initialising.
 name: cipherchat
 
 services:
   postgres:
-    image: postgres:17-alpine
+    # Postgres 17 with the pgvector extension: the semantic index of room messages (docs/AI_PLATFORM.md).
+    image: pgvector/pgvector:0.8.2-pg17
     restart: unless-stopped
     environment:
       POSTGRES_DB: cipherchat
@@ -110,6 +112,13 @@ services:
       AI_BASE_URL: ${AI_BASE_URL:-}
       AI_MODEL: ${AI_MODEL:-}
       AI_API_KEY: ${AI_API_KEY:-}
+      AI_EMBEDDING_BASE_URL: ${AI_EMBEDDING_BASE_URL:-}
+      AI_EMBEDDING_MODEL: ${AI_EMBEDDING_MODEL:-}
+      AI_EMBEDDING_API_KEY: ${AI_EMBEDDING_API_KEY:-}
+      AI_EMBEDDING_QUERY_PREFIX: "${AI_EMBEDDING_QUERY_PREFIX:-}"
+      AI_EMBEDDING_MIN_SIMILARITY: ${AI_EMBEDDING_MIN_SIMILARITY:-0.5}
+      AI_INDEX_EXACT_SCAN_LIMIT: ${AI_INDEX_EXACT_SCAN_LIMIT:-50000}
+      AI_REQUEST_TIMEOUT: ${AI_REQUEST_TIMEOUT:-PT120S}
       LOG_FORMAT: ${LOG_FORMAT:-}
       # Per-address budget for register/login/2FA. Automated suites that create many accounts from one address
       # (the Playwright E2E run) raise it; the per-account login limit is independent and stays at 10.
