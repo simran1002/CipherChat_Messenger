@@ -12,7 +12,7 @@ export interface AuthUser {
 }
 
 /** Client-side delivery state for a message bubble's tick indicator. */
-export type DeliveryState = "sending" | "queued" | "sent" | "delivered" | "read";
+export type DeliveryState = "sending" | "queued" | "sent" | "delivered" | "read" | "failed";
 
 /**
  * Message shape used by the chatroom UI. Superset of the socket payload:
@@ -68,6 +68,8 @@ export interface DmMessage {
   dp?: string;
   createdAt: string;
   _pending?: boolean;
+  /** Sealed and stored in the offline queue; sent on the next reconnect. */
+  _queued?: boolean;
 }
 
 /** Mirrors ChatroomDtos.RoomView — `createdBy` is a user id, name is separate. */

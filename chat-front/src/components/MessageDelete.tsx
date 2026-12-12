@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { TrashIcon, ExclamationTriangleIcon, XMarkIcon } from "@heroicons/react/24/outline";
+import { useDialog } from "../hooks/useDialog";
 
 /**
  * Props:
@@ -18,6 +19,7 @@ interface MessageDeleteProps {
 
 const MessageDelete = ({ messageId, messagePreview, onDelete, onCancel }: MessageDeleteProps) => {
   const [processing, setProcessing] = useState(false);
+  const { ref: dialogRef, dialogProps } = useDialog(onCancel, "message-delete-title");
 
   const handleConfirm = async () => {
     setProcessing(true);
@@ -35,10 +37,12 @@ const MessageDelete = ({ messageId, messagePreview, onDelete, onCancel }: Messag
         onClick={onCancel}
       >
         <motion.div
+          ref={dialogRef}
+          {...dialogProps}
           initial={{ scale: 0.9, opacity: 0 }}
           animate={{ scale: 1, opacity: 1 }}
           exit={{ scale: 0.9, opacity: 0 }}
-          className="bg-gray-800 border border-gray-700 rounded-2xl w-full max-w-sm shadow-2xl"
+          className="bg-gray-800 border border-gray-700 rounded-2xl w-full max-w-sm shadow-2xl outline-none"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="flex items-center gap-3 p-5 border-b border-gray-700">
@@ -46,10 +50,10 @@ const MessageDelete = ({ messageId, messagePreview, onDelete, onCancel }: Messag
               <ExclamationTriangleIcon className="w-5 h-5 text-red-400" />
             </div>
             <div>
-              <h3 className="font-semibold text-white">Delete Message</h3>
+              <h3 id="message-delete-title" className="font-semibold text-white">Delete Message</h3>
               <p className="text-xs text-gray-500">This cannot be undone</p>
             </div>
-            <button onClick={onCancel} className="ml-auto p-1 text-gray-500 hover:text-white transition-colors">
+            <button onClick={onCancel} className="ml-auto p-1 text-gray-500 hover:text-white transition-colors" aria-label="Close">
               <XMarkIcon className="w-4 h-4" />
             </button>
           </div>

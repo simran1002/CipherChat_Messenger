@@ -76,7 +76,8 @@ const Toaster = () => {
   };
 
   return (
-    <div className="fixed top-4 right-4 z-50 space-y-2">
+    // Polite live region: screen readers announce new toasts without interrupting
+    <div className="fixed top-4 right-4 z-50 space-y-2" role="status" aria-live="polite">
       <AnimatePresence>
         {toasts.map((toast) => {
           const styles = getToastStyles(toast.type);
@@ -103,6 +104,7 @@ const Toaster = () => {
                 <div className="ml-4 flex-shrink-0">
                   <button
                     onClick={() => removeToast(toast.id)}
+                    aria-label="Dismiss notification"
                     className={`${styles.text} hover:bg-opacity-20 hover:bg-black rounded-md inline-flex items-center justify-center p-1 transition-colors duration-200`}
                   >
                     <XMarkIcon className="h-4 w-4" />

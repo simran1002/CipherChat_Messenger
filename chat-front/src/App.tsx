@@ -1,8 +1,10 @@
 import { lazy, Suspense, useState, useEffect, useCallback, useRef, type ReactNode } from "react";
-import { BrowserRouter as Router, Routes, Route, Navigate } from "react-router-dom";
+import { BrowserRouter as Router, Routes, Route, Navigate, useParams } from "react-router-dom";
+import { MotionConfig } from "framer-motion";
 import { createStompSocket } from "./services/stompSocket";
 import Header from "./components/Header";
 import Toaster from "./components/Toaster";
+import ErrorBoundary from "./components/ErrorBoundary";
 import { ThemeProvider } from "./contexts/ThemeContext";
 import { SocketContext } from "./contexts/SocketContext";
 import api, { getSocketUrl, refreshAccessToken } from "./services/api";
@@ -26,6 +28,14 @@ function ProtectedRoute({ children }: { children: ReactNode }) {
   const token = localStorage.getItem("CC_Token");
   if (!token) return <Navigate to="/login" replace />;
   return <>{children}</>;
+}
+
+// Keyed on the room id so navigating room → room remounts the page. Without it
+// the same ChatroomPage instance is reused and its refs (first-load flag,
+// sequence watermark, pagination cursor) leak from the previous room.
+function ChatroomRoute({ user }: { user: AuthUser | null }) {
+  const { chatroomId } = useParams();
+  return <ChatroomPage key={chatroomId} user={user} />;
 }
 
 function FullScreenSpinner({ label }: { label: string }) {
@@ -138,10 +148,13 @@ function App() {
   return (
     <ThemeProvider>
       <SocketContext.Provider value={{ socket, setupSocket, logout: handleLogout }}>
+        {/* reducedMotion="user": honours the OS "reduce motion" setting for every framer-motion animation */}
+        <MotionConfig reducedMotion="user">
         <Router>
           <div className="min-h-screen bg-gray-50 dark:bg-gray-900">
             <Header user={user} onLogout={handleLogout} />
             <main>
+              <ErrorBoundary>
               <Suspense fallback={<FullScreenSpinner label="Loading..." />}>
                 <Routes>
                   <Route path="/" element={<IndexPage />} />
@@ -171,12 +184,13 @@ function App() {
                     path="/chatroom/:chatroomId"
                     element={
                       <ProtectedRoute>
-                        <ChatroomPage user={user} />
+                        <ChatroomRoute user={user} />
                       </ProtectedRoute>
                     }
                   />
+                  {/* Optional segment: /messages is the inbox, /messages/:id deep-links one conversation */}
                   <Route
-                    path="/messages"
+                    path="/messages/:conversationId?"
                     element={
                       <ProtectedRoute>
                         <DirectMessagesPage user={user} />
@@ -213,10 +227,12 @@ function App() {
                   />
                 </Routes>
               </Suspense>
+              </ErrorBoundary>
             </main>
             <Toaster />
           </div>
         </Router>
+        </MotionConfig>
       </SocketContext.Provider>
     </ThemeProvider>
   );

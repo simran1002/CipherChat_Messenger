@@ -15,6 +15,7 @@ import {
 import api, { apiErrorMessage, getApiUrl } from "../services/api";
 import { makeToast } from "../utils/toast";
 import { stringToColor, getInitials } from "../utils/helpers";
+import { useDialog } from "../hooks/useDialog";
 
 export interface RoomMembersPanelProps {
   chatroomId: string;
@@ -84,8 +85,15 @@ const RoomMembersPanel = ({ chatroomId, isOpen, onClose, onLeft }: RoomMembersPa
   const [inviteSearch, setInviteSearch] = useState("");
   const [invitingId, setInvitingId] = useState<string | null>(null);
   const [leaving, setLeaving] = useState(false);
+  // Two-step leave: the first click only reveals the confirmation
+  const [confirmLeave, setConfirmLeave] = useState(false);
   const [transferTarget, setTransferTarget] = useState<RoomMember | null>(null);
   const [savingRole, setSavingRole] = useState(false);
+  const { ref: dialogRef, dialogProps } = useDialog(onClose, "room-members-title", isOpen);
+
+  useEffect(() => {
+    if (!isOpen) setConfirmLeave(false);
+  }, [isOpen]);
 
   const myId = useMemo(() => {
     try {
@@ -183,6 +191,7 @@ const RoomMembersPanel = ({ chatroomId, isOpen, onClose, onLeft }: RoomMembersPa
       makeToast("error", apiErrorMessage(err, "Failed to leave the room"));
     } finally {
       setLeaving(false);
+      setConfirmLeave(false);
     }
   };
 
@@ -197,18 +206,20 @@ const RoomMembersPanel = ({ chatroomId, isOpen, onClose, onLeft }: RoomMembersPa
           onClick={onClose}
         >
           <motion.div
+            ref={dialogRef}
+            {...dialogProps}
             initial={{ x: "100%" }}
             animate={{ x: 0 }}
             exit={{ x: "100%" }}
             transition={{ type: "tween", duration: 0.25 }}
-            className="relative w-full max-w-sm h-full bg-gray-900/95 backdrop-blur-md border-l border-gray-700/50 shadow-2xl flex flex-col"
+            className="relative w-full max-w-sm h-full bg-gray-900/95 backdrop-blur-md border-l border-gray-700/50 shadow-2xl flex flex-col outline-none"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Header */}
             <div className="flex items-center justify-between px-5 py-4 border-b border-gray-700/50">
               <div className="flex items-center gap-2">
                 <UsersIcon className="w-5 h-5 text-violet-400" />
-                <h2 className="text-base font-semibold text-white">Members</h2>
+                <h2 id="room-members-title" className="text-base font-semibold text-white">Members</h2>
                 <span className="text-xs text-gray-500">({members.length})</span>
                 {isPrivate && (
                   <span className="flex items-center gap-1 text-[10px] text-violet-400 bg-violet-500/10 border border-violet-500/30 rounded-full px-2 py-0.5">
@@ -333,15 +344,40 @@ const RoomMembersPanel = ({ chatroomId, isOpen, onClose, onLeft }: RoomMembersPa
             {/* Footer — leave room */}
             {myRole && (
               <div className="px-5 py-4 border-t border-gray-700/50">
-                <button
-                  onClick={() => void handleLeave()}
-                  disabled={isOwner || leaving}
-                  title={isOwner ? "Transfer ownership first" : undefined}
-                  className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl text-sm font-medium text-red-400 border border-red-500/30 hover:bg-red-500/10 hover:border-red-500/60 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent transition-all"
-                >
-                  <ArrowRightOnRectangleIcon className="w-4 h-4" />
-                  <span>{leaving ? "Leaving…" : "Leave room"}</span>
-                </button>
+                {confirmLeave ? (
+                  <div role="group" aria-label="Confirm leaving the room">
+                    <p className="text-sm text-gray-300 mb-3 text-center">
+                      Leave this room? You'll need a new invite to get back into a private room.
+                    </p>
+                    <div className="flex gap-2">
+                      <button
+                        onClick={() => setConfirmLeave(false)}
+                        disabled={leaving}
+                        className="flex-1 py-2 rounded-xl border border-gray-600 text-sm text-gray-300 hover:text-white hover:border-gray-500 disabled:opacity-50 transition-all"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        onClick={() => void handleLeave()}
+                        disabled={leaving}
+                        className="flex-1 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-sm font-medium text-white disabled:opacity-50 flex items-center justify-center gap-2 transition-all"
+                      >
+                        <ArrowRightOnRectangleIcon className="w-4 h-4" />
+                        {leaving ? "Leaving…" : "Yes, leave"}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    onClick={() => setConfirmLeave(true)}
+                    disabled={isOwner}
+                    title={isOwner ? "Transfer ownership first" : undefined}
+                    className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl text-sm font-medium text-red-400 border border-red-500/30 hover:bg-red-500/10 hover:border-red-500/60 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent transition-all"
+                  >
+                    <ArrowRightOnRectangleIcon className="w-4 h-4" />
+                    <span>Leave room</span>
+                  </button>
+                )}
                 {isOwner && (
                   <p className="text-[11px] text-gray-600 text-center mt-1.5">Transfer ownership first</p>
                 )}
@@ -358,12 +394,15 @@ const RoomMembersPanel = ({ chatroomId, isOpen, onClose, onLeft }: RoomMembersPa
                   className="absolute inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center p-6 z-10"
                 >
                   <motion.div
+                    role="alertdialog"
+                    aria-modal="true"
+                    aria-labelledby="transfer-ownership-title"
                     initial={{ scale: 0.9, opacity: 0 }}
                     animate={{ scale: 1, opacity: 1 }}
                     exit={{ scale: 0.9, opacity: 0 }}
                     className="bg-gray-800 border border-gray-700 rounded-2xl p-5 w-full shadow-2xl"
                   >
-                    <h3 className="text-base font-semibold text-white mb-2">Transfer ownership?</h3>
+                    <h3 id="transfer-ownership-title" className="text-base font-semibold text-white mb-2">Transfer ownership?</h3>
                     <p className="text-sm text-gray-400 mb-4">
                       <span className="text-amber-400 font-medium">{transferTarget.user.name}</span> will become the owner
                       of this room. You will become an admin.

@@ -28,7 +28,7 @@ const stripOrigin: NonNullable<ProxyOptions["configure"]> = (proxy) => {
   proxy.on("proxyReqWs", (proxyReq) => proxyReq.removeHeader("origin"));
 };
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   plugins: [react()],
   server: {
     // VITE_PORT: run alongside other projects that own :3000 (pairs with
@@ -43,7 +43,10 @@ export default defineConfig({
   },
   build: {
     outDir: "dist",
-    sourcemap: true,
+    // Production: maps are emitted but not referenced (`hidden`), so they can
+    // be uploaded to an error tracker without shipping the app's source to
+    // every visitor. Dev/preview builds keep full maps for debugging.
+    sourcemap: mode === "production" ? "hidden" : true,
     rollupOptions: {
       output: {
         // Long-lived vendor chunks: app-code edits no longer bust the cached
@@ -60,4 +63,4 @@ export default defineConfig({
     globals: true,
     setupFiles: ["./src/setupTests.ts"],
   },
-});
+}));

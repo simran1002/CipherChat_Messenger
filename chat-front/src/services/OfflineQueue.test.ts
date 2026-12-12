@@ -116,6 +116,33 @@ describe("OfflineQueue", () => {
     expect(off).toHaveBeenCalledWith("syncOfflineQueueResult", expect.any(Function));
   });
 
+  it("drain carries replyTo, expiresIn and mentions through to the sync payload", async () => {
+    const replyTo = { messageId: "42", preview: "earlier", senderName: "Ann" };
+    await enqueue({
+      kind: "chatroom",
+      targetId: "r1",
+      clientMessageId: "c1",
+      payload: { message: "with extras", replyTo, expiresIn: 300, mentions: ["u-a", "u-b"] },
+    });
+    // A plain message must not grow undefined keys
+    await enqueue(chatroomItem("r1", "plain", "c2"));
+
+    const { socket, emit, captured } = makeDrainSocket();
+    const drainPromise = drain(socket);
+    await vi.waitFor(() => expect(emit).toHaveBeenCalledTimes(1));
+
+    expect(emit).toHaveBeenCalledWith("syncOfflineQueue", {
+      messages: [
+        { chatroomId: "r1", message: "with extras", clientMessageId: "c1", replyTo, expiresIn: 300, mentions: ["u-a", "u-b"] },
+        { chatroomId: "r1", message: "plain", clientMessageId: "c2" },
+      ],
+    });
+
+    await captured.handler!({ results: [{ clientMessageId: "c1", ok: true }, { clientMessageId: "c2", ok: true }] });
+    await drainPromise;
+    expect(await getAll()).toHaveLength(0);
+  });
+
   it("drain with an empty queue emits nothing", async () => {
     const { socket, emit, once } = makeDrainSocket();
 

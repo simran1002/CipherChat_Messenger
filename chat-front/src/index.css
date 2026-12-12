@@ -70,3 +70,31 @@
   from { opacity: 0; transform: translateY(10px); }
   to { opacity: 1; transform: translateY(0); }
 }
+
+/*
+ * Message-row action toolbar. Revealed on hover / keyboard focus on pointer
+ * devices; on touch devices there is no hover, so it is always visible.
+ */
+.msg-actions {
+  opacity: 0;
+  transition: opacity 120ms ease-out;
+}
+.group:hover .msg-actions,
+.group:focus-within .msg-actions,
+.msg-actions:focus-within {
+  opacity: 1;
+}
+@media (hover: none) {
+  .msg-actions {
+    opacity: 1;
+  }
+}
+
+/* Users who asked the OS for less motion get no decorative animation at all */
+@media (prefers-reduced-motion: reduce) {
+  .animate-bounce,
+  .animate-pulse,
+  .animate-fade-in {
+    animation: none;
+  }
+}

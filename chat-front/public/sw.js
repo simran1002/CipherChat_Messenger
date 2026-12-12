@@ -27,11 +27,52 @@ self.addEventListener("sync", (event) => {
 // Pages post {type:"flush-outbox", apiBase} when they go offline→online in browsers without Background Sync.
 self.addEventListener("message", (event) => {
   const data = event.data || {};
-  if (data.type === "config" && typeof data.apiBase === "string") apiBase = data.apiBase;
+  if (data.type === "config" && typeof data.apiBase === "string") {
+    apiBase = data.apiBase;
+    // The worker is torn down between events, so an in-memory value is gone by the time a
+    // `sync` fires hours later — persist it and read it back in flushOutbox().
+    event.waitUntil(saveApiBase(data.apiBase).catch(() => {}));
+  }
   if (data.type === "flush-outbox") event.waitUntil(flushOutbox());
 });
 
 let apiBase = "";
+
+// Own tiny DB for worker config. The app's "CipherChat" DB is versioned by OfflineQueue.ts;
+// adding a store there would force a version bump the page doesn't know about.
+const META_DB = "CipherChatSW";
+const META_STORE = "meta";
+const API_BASE_KEY = "apiBase";
+
+function openMetaDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(META_DB, 1);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains(META_STORE)) req.result.createObjectStore(META_STORE);
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function saveApiBase(value) {
+  const db = await openMetaDb();
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(META_STORE, "readwrite");
+    tx.objectStore(META_STORE).put(value, API_BASE_KEY);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function loadApiBase() {
+  const db = await openMetaDb();
+  return new Promise((resolve, reject) => {
+    const req = db.transaction(META_STORE, "readonly").objectStore(META_STORE).get(API_BASE_KEY);
+    req.onsuccess = () => resolve(typeof req.result === "string" ? req.result : "");
+    req.onerror = () => reject(req.error);
+  });
+}
 
 function openDb() {
   return new Promise((resolve, reject) => {
@@ -73,6 +114,9 @@ async function flushOutbox() {
   const db = await openDb();
   const items = (await readAll(db)).sort((a, b) => (a.queuedAt || 0) - (b.queuedAt || 0));
   if (items.length === 0) return;
+
+  // A fresh worker instance has an empty apiBase; "" (same origin) is a valid stored value too.
+  if (!apiBase) apiBase = await loadApiBase().catch(() => "");
 
   const token = await accessToken(); // throws → the sync event is retried by the browser with backoff
   for (const item of items) {

@@ -9,6 +9,7 @@ import { CheckBadgeIcon, ShieldCheckIcon, XMarkIcon } from "@heroicons/react/24/
 import { makeToast } from "../utils/toast";
 import e2eeService from "../services/E2EEService";
 import { isNoKeysError } from "../hooks/useE2EE";
+import { useDialog } from "../hooks/useDialog";
 
 interface SafetyNumberModalProps {
   peerId: string;
@@ -25,6 +26,7 @@ type ModalState =
 const SafetyNumberModal = ({ peerId, peerName, onClose }: SafetyNumberModalProps) => {
   const [state, setState] = useState<ModalState>({ kind: "loading" });
   const [marking, setMarking] = useState(false);
+  const { ref: dialogRef, dialogProps } = useDialog(onClose, "safety-number-title");
 
   useEffect(() => {
     let cancelled = false;
@@ -72,10 +74,12 @@ const SafetyNumberModal = ({ peerId, peerName, onClose }: SafetyNumberModalProps
         onClick={onClose}
       >
         <motion.div
+          ref={dialogRef}
+          {...dialogProps}
           initial={{ scale: 0.9, opacity: 0 }}
           animate={{ scale: 1, opacity: 1 }}
           exit={{ scale: 0.9, opacity: 0 }}
-          className="bg-gray-800 border border-gray-700 rounded-2xl w-full max-w-sm shadow-2xl"
+          className="bg-gray-800 border border-gray-700 rounded-2xl w-full max-w-sm shadow-2xl outline-none"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="flex items-center gap-3 p-5 border-b border-gray-700">
@@ -83,7 +87,7 @@ const SafetyNumberModal = ({ peerId, peerName, onClose }: SafetyNumberModalProps
               <ShieldCheckIcon className="w-5 h-5 text-primary-400" />
             </div>
             <div>
-              <h3 className="font-semibold text-white">Safety Number</h3>
+              <h3 id="safety-number-title" className="font-semibold text-white">Safety Number</h3>
               <p className="text-xs text-gray-500">with {peerName}</p>
             </div>
             <button

@@ -163,6 +163,30 @@ describe("SafetyNumberModal", () => {
     expect(screen.queryAllByText(FIVE_DIGITS)).toHaveLength(0);
   });
 
+  it("is a labelled modal dialog: focus moves inside, Escape closes, focus returns to the opener", async () => {
+    service.safetyNumberFor.mockResolvedValueOnce({ digits: DIGITS, formatted: FORMATTED, verified: true });
+    const opener = document.createElement("button");
+    opener.textContent = "open";
+    document.body.appendChild(opener);
+    opener.focus();
+
+    const onClose = vi.fn();
+    const { unmount } = render(<SafetyNumberModal peerId={PEER_ID} peerName={PEER_NAME} onClose={onClose} />);
+    await screen.findByText("Verified");
+
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    expect(dialog).toHaveAccessibleName("Safety Number");
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    unmount();
+    expect(document.activeElement).toBe(opener);
+    opener.remove();
+  });
+
   it("close button and backdrop click call onClose; clicks inside the card do not", async () => {
     service.safetyNumberFor.mockResolvedValueOnce({ digits: DIGITS, formatted: FORMATTED, verified: true });
     const { onClose } = renderModal();

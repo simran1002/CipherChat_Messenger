@@ -12,7 +12,7 @@
  * v1 → v2 upgrade migrates existing rows to
  * `{kind:"chatroom", targetId: chatroomId, payload:{message,replyTo,expiresIn}}`.
  */
-import type { AppSocket, DirectMessagePayload, DmMessageAck } from "../types";
+import type { AppSocket, DirectMessagePayload, DmMessageAck, ReplyToRef } from "../types";
 
 const DB_NAME = "CipherChat";
 const DB_VERSION = 2;
@@ -22,8 +22,9 @@ export type QueueKind = "chatroom" | "dm";
 
 export interface ChatroomQueuePayload {
   message: string;
-  replyTo?: unknown;
+  replyTo?: ReplyToRef;
   expiresIn?: number;
+  mentions?: string[];
 }
 
 export type DmQueuePayload = Pick<DirectMessagePayload, "message" | "envelope">;
@@ -44,7 +45,7 @@ interface LegacyQueuedMessage {
   clientMessageId?: string;
   chatroomId: string;
   message: string;
-  replyTo?: unknown;
+  replyTo?: ReplyToRef;
   expiresIn?: number;
   queuedAt?: number;
 }
@@ -186,6 +187,11 @@ export async function drain(socket: AppSocket): Promise<void> {
         chatroomId: i.targetId,
         message: i.payload.message,
         clientMessageId: i.clientMessageId,
+        // Carried through so a reply / self-destruct / mention queued offline
+        // lands as the user composed it, not as a bare text message.
+        ...(i.payload.replyTo ? { replyTo: i.payload.replyTo } : {}),
+        ...(i.payload.expiresIn ? { expiresIn: i.payload.expiresIn } : {}),
+        ...(i.payload.mentions?.length ? { mentions: i.payload.mentions } : {}),
       })),
     });
   });

@@ -13,6 +13,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import { MagnifyingGlassIcon, XMarkIcon } from "@heroicons/react/24/outline";
 import { searchMessages } from "../search/searchClient";
 import { formatTime } from "../utils/helpers";
+import { useDialog } from "../hooks/useDialog";
 import type { DmConversation } from "../types";
 
 interface GlobalSearchModalProps {
@@ -34,6 +35,7 @@ const GlobalSearchModal = ({ conversations, onClose, onJump }: GlobalSearchModal
   const [term, setTerm] = useState("");
   const [results, setResults] = useState<ResultRow[] | null>(null);
   const [searching, setSearching] = useState(false);
+  const { ref: dialogRef, dialogProps } = useDialog(onClose, "global-search-title");
 
   useEffect(() => {
     const q = term.trim();
@@ -87,12 +89,15 @@ const GlobalSearchModal = ({ conversations, onClose, onJump }: GlobalSearchModal
         onClick={onClose}
       >
         <motion.div
+          ref={dialogRef}
+          {...dialogProps}
           initial={{ scale: 0.95, opacity: 0, y: -10 }}
           animate={{ scale: 1, opacity: 1, y: 0 }}
           exit={{ scale: 0.95, opacity: 0, y: -10 }}
-          className="bg-gray-800 border border-gray-700 rounded-2xl w-full max-w-lg shadow-2xl max-h-[70vh] flex flex-col"
+          className="bg-gray-800 border border-gray-700 rounded-2xl w-full max-w-lg shadow-2xl max-h-[70vh] flex flex-col outline-none"
           onClick={(e) => e.stopPropagation()}
         >
+          <h2 id="global-search-title" className="sr-only">Search all conversations</h2>
           <div className="flex items-center gap-2 p-4 border-b border-gray-700 shrink-0">
             <MagnifyingGlassIcon className="w-5 h-5 text-gray-500 shrink-0" />
             <input

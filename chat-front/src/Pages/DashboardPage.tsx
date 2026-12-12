@@ -58,18 +58,26 @@ const DashboardPage = () => {
   const [isCreating, setIsCreating] = useState(false);
   const [searchTerm, setSearchTerm] = useState("");
   const [showCreateForm, setShowCreateForm] = useState(false);
+  // A failed load is not "no rooms" — it gets its own state with a Retry.
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const getChatrooms = useCallback(async () => {
     try {
       const response = await api.get("/api/v1/chatrooms");
       setChatrooms((response.data as RawRoomView[]).map(mapRawRoom));
+      setLoadError(null);
     } catch (err) {
       console.error("Error fetching chatrooms:", err);
-      makeToast("error", "Failed to load chatrooms");
+      setLoadError(apiErrorMessage(err, "Couldn't load your chatrooms"));
     } finally {
       setIsLoading(false);
     }
   }, []);
+
+  const retryLoad = () => {
+    setIsLoading(true);
+    void getChatrooms();
+  };
 
   useEffect(() => {
     void getChatrooms();
@@ -281,7 +289,21 @@ const DashboardPage = () => {
           )}
         </AnimatePresence>
 
-        {filteredChatrooms.length === 0 ? (
+        {loadError ? (
+          <div role="alert" className="text-center py-20">
+            <div className="w-20 h-20 bg-gray-800 rounded-full flex items-center justify-center mx-auto mb-6">
+              <ChatBubbleLeftRightIcon className="w-10 h-10 text-red-400" />
+            </div>
+            <h3 className="text-lg font-medium text-white mb-2">Couldn't load chatrooms</h3>
+            <p className="text-gray-400 mb-6">{loadError}</p>
+            <button
+              onClick={retryLoad}
+              className="bg-gradient-to-r from-primary-500 to-secondary-500 text-white px-6 py-2.5 rounded-xl font-medium shadow-lg shadow-primary-500/25"
+            >
+              Retry
+            </button>
+          </div>
+        ) : filteredChatrooms.length === 0 ? (
           <div className="text-center py-20">
             <div className="w-20 h-20 bg-gray-800 rounded-full flex items-center justify-center mx-auto mb-6">
               <ChatBubbleLeftRightIcon className="w-10 h-10 text-gray-600" />

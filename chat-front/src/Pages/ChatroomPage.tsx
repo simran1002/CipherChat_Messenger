@@ -11,10 +11,11 @@ import {
   SignalSlashIcon,
 } from "@heroicons/react/24/outline";
 import { makeToast } from "../utils/toast";
+import { isRetryableSendError, sendErrorMessage } from "../utils/errorMessages";
 import api, { apiErrorMessage } from "../services/api";
 import notificationService from "../services/NotificationService";
 import { drain as drainOfflineQueue } from "../services/OfflineQueue";
-import { useMessageDelivery } from "../hooks/useMessageDelivery";
+import { useMessageDelivery, type SendInput } from "../hooks/useMessageDelivery";
 import { getCurrentUserId } from "../hooks/useCurrentUser";
 import MessageList, { type MessageListHandle, type ScrollMeta } from "../components/MessageList";
 import MessageInput from "../components/MessageInput";
@@ -155,10 +156,11 @@ const ChatroomPage = ({ user }: ChatroomPageProps) => {
   const { send: sendWithGuarantee, pendingCount } = useMessageDelivery(socket, chatroomId);
 
   // Decode userId from JWT
+  // Desktop-notification permission is requested from the bell in the header
+  // (a user gesture), never on mount.
   useEffect(() => {
     const id = getCurrentUserId();
     if (id) setUserId(id);
-    notificationService.requestPermission();
   }, []);
 
   // Latest catch-up function, reachable from the long-lived socket handlers without re-subscribing them.
@@ -304,7 +306,9 @@ const ChatroomPage = ({ user }: ChatroomPageProps) => {
     try {
       const res = await api.get(`/api/v1/chatrooms/${chatroomId}/pinned`);
       setPinnedMessages((res.data as RawChatroomMessage[]).map(mapRawMessage));
-    } catch {}
+    } catch (err) {
+      makeToast("error", apiErrorMessage(err, "Couldn't load pinned messages"));
+    }
   }, [chatroomId]);
 
   useEffect(() => {
@@ -522,6 +526,49 @@ const ChatroomPage = ({ user }: ChatroomPageProps) => {
     return () => { socket.emit("leaveRoom", { chatroomId }); };
   }, [socket, chatroomId]);
 
+  // What each in-flight/failed bubble was sent with, so a retry resends the exact same payload.
+  const retryInputsRef = useRef(new Map<string, SendInput>());
+
+  /**
+   * Hand a message to the delivery hook and reconcile the optimistic bubble
+   * with whatever comes back. Every terminal error gets a readable toast; a
+   * refusal that a retry can't fix (kicked from the room, invalid content)
+   * removes the bubble, anything else leaves it marked failed with tap-to-retry.
+   */
+  const deliver = useCallback(
+    async (clientMessageId: string, input: SendInput) => {
+      const dropStatus = () =>
+        setDeliveryStatus((prev) => { const n = { ...prev }; delete n[clientMessageId]; return n; });
+      try {
+        const result = await sendWithGuarantee(input);
+        if ("queued" in result && result.queued) {
+          // Offline — keep optimistic bubble, show queued status
+          setDeliveryStatus((prev) => ({ ...prev, [clientMessageId]: "queued" }));
+          return;
+        }
+        if (result.ok) {
+          retryInputsRef.current.delete(clientMessageId);
+          return;
+        }
+        if ("error" in result) {
+          makeToast("error", sendErrorMessage(result.error));
+          if (isRetryableSendError(result.error)) {
+            setDeliveryStatus((prev) => ({ ...prev, [clientMessageId]: "failed" }));
+          } else {
+            setMessages((prev) => prev.filter((m) => m.clientMessageId !== clientMessageId));
+            dropStatus();
+            retryInputsRef.current.delete(clientMessageId);
+          }
+        }
+      } catch {
+        // enqueue/IndexedDB failure or a thrown transport error: keep the text, offer a retry
+        makeToast("error", sendErrorMessage(undefined));
+        setDeliveryStatus((prev) => ({ ...prev, [clientMessageId]: "failed" }));
+      }
+    },
+    [sendWithGuarantee]
+  );
+
   // Send text message — uses delivery hook (ACK + retry + offline queue)
   const sendMessage = useCallback(async (e?: FormEvent) => {
     e?.preventDefault();
@@ -558,26 +605,28 @@ const ChatroomPage = ({ user }: ChatroomPageProps) => {
     setTimeout(() => scrollToBottom(), 50);
     inputRef.current?.focus();
 
-    const result = await sendWithGuarantee({
+    const input = {
       message: text,
       replyTo: replyTo ? { messageId: replyTo.messageId, preview: replyTo.preview, senderName: replyTo.senderName } : undefined,
       expiresIn: expiresIn || undefined,
       clientMessageId,
       ...(msgMentions.length > 0 ? { mentions: msgMentions } : {}),
-    });
+    };
+    retryInputsRef.current.set(clientMessageId, input);
+    await deliver(clientMessageId, input);
+  }, [newMessage, socket, chatroomId, replyTo, expiresIn, mentions, userId, user, deliver, scrollToBottom]);
 
-    if ("queued" in result && result.queued) {
-      // Offline — keep optimistic bubble, show queued status
-      setDeliveryStatus((prev) => ({ ...prev, [clientMessageId]: "queued" }));
-    } else if ("error" in result && !result.ok) {
-      if (result.error === "rate_limited") {
-        makeToast("error", "Slow down — you're sending too fast");
-        // Remove the optimistic bubble
-        setMessages((prev) => prev.filter((m) => m.clientMessageId !== clientMessageId));
-        setDeliveryStatus((prev) => { const n = { ...prev }; delete n[clientMessageId]; return n; });
-      }
-    }
-  }, [newMessage, socket, chatroomId, replyTo, expiresIn, mentions, userId, user, sendWithGuarantee, scrollToBottom]);
+  /** Tap-to-retry on a failed bubble: same clientMessageId, so the server dedupes any double delivery. */
+  const retrySend = useCallback(
+    (msg: ChatMessage) => {
+      const cmid = msg.clientMessageId;
+      if (!cmid) return;
+      const input = retryInputsRef.current.get(cmid) ?? { message: msg.message, replyTo: msg.replyTo ?? undefined, clientMessageId: cmid };
+      setDeliveryStatus((prev) => ({ ...prev, [cmid]: "sending" }));
+      void deliver(cmid, input);
+    },
+    [deliver]
+  );
 
   const sendFile = (fileData: Omit<ChatroomFileMessagePayload, "chatroomId" | "replyTo">) => {
     if (!socket) return;
@@ -636,7 +685,9 @@ const ChatroomPage = ({ user }: ChatroomPageProps) => {
       const reactions = res.data.reactions as ReactionEntry[];
       setMessages((prev) => prev.map((m) => m._id === messageId ? { ...m, reactions } : m));
       socket?.emit("reactionToggled", { chatroomId, messageId, reactions });
-    } catch {}
+    } catch (err) {
+      makeToast("error", apiErrorMessage(err, "Couldn't update reaction"));
+    }
   };
 
   const handlePin = async (messageId: string) => {
@@ -647,13 +698,15 @@ const ChatroomPage = ({ user }: ChatroomPageProps) => {
       socket?.emit("messagePinned", { chatroomId, messageId, pinned });
       loadPinned();
       makeToast("success", pinned ? "Message pinned" : "Message unpinned");
-    } catch {}
+    } catch (err) {
+      makeToast("error", apiErrorMessage(err, "Couldn't pin the message"));
+    }
   };
 
   const displayedMessages = searchResults !== null ? searchResults : messages;
 
   return (
-    <div className="flex h-[calc(100vh-72px)]" style={{ background: "linear-gradient(135deg, #0f0f1a 0%, #1a1030 40%, #0d1a2e 100%)" }}>
+    <div className="flex h-[calc(100dvh-72px)]" style={{ background: "linear-gradient(135deg, #0f0f1a 0%, #1a1030 40%, #0d1a2e 100%)" }}>
       {/* Online users sidebar */}
       <aside
         className={`${showSidebar ? "translate-x-0" : "-translate-x-full md:translate-x-0"} fixed md:relative z-30 w-64 h-full border-r border-gray-700/50 flex flex-col transition-transform duration-300 bg-gray-900/80 backdrop-blur-sm`}
@@ -692,7 +745,12 @@ const ChatroomPage = ({ user }: ChatroomPageProps) => {
             {showSearch ? (
               <MessageSearchBar onSearch={handleSearch} onClose={() => { setShowSearch(false); setSearchResults(null); setSearchQuery(""); }} />
             ) : (
-              <button onClick={() => setShowSearch(true)} className="p-2 hover:bg-gray-700 rounded-xl text-gray-400 hover:text-white transition-colors">
+              <button
+                onClick={() => setShowSearch(true)}
+                className="p-2 hover:bg-gray-700 rounded-xl text-gray-400 hover:text-white transition-colors"
+                title="Search messages"
+                aria-label="Search messages"
+              >
                 <MagnifyingGlassIcon className="w-5 h-5" />
               </button>
             )}
@@ -708,10 +766,17 @@ const ChatroomPage = ({ user }: ChatroomPageProps) => {
               onClick={() => setShowAI((v) => !v)}
               className={`p-2 hover:bg-gray-700 rounded-xl transition-colors ${showAI ? "text-violet-400 bg-violet-500/10" : "text-gray-400"}`}
               title="AI Co-Pilot"
+              aria-label="AI Co-Pilot"
+              aria-pressed={showAI}
             >
               <SparklesIcon className="w-5 h-5" />
             </button>
-            <button className="md:hidden p-2 hover:bg-gray-700 rounded-xl" onClick={() => setShowSidebar(!showSidebar)}>
+            <button
+              className="md:hidden p-2 hover:bg-gray-700 rounded-xl"
+              onClick={() => setShowSidebar(!showSidebar)}
+              aria-label="Online users"
+              aria-expanded={showSidebar}
+            >
               <UsersIcon className="w-5 h-5 text-gray-400" />
             </button>
             <div className="hidden sm:flex items-center gap-1.5 px-2">
@@ -772,6 +837,7 @@ const ChatroomPage = ({ user }: ChatroomPageProps) => {
             onReply={(msg: ChatMessage) => setReplyTo({ messageId: msg._id, preview: msg.message?.slice(0, 80) || "File", senderName: msg.name })}
             onPin={handlePin}
             onReact={handleReact}
+            onRetry={retrySend}
             typingUsers={typingUsers}
             searchQuery={searchQuery}
             deliveryStatus={deliveryStatus}

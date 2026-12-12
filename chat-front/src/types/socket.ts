@@ -92,6 +92,10 @@ export interface OfflineQueueItem {
   chatroomId: string;
   message: string;
   clientMessageId?: string;
+  /** Same optional fields as a live ChatroomMessagePayload — a queued send is not a lesser send. */
+  replyTo?: ReplyToRef;
+  expiresIn?: number;
+  mentions?: string[];
 }
 
 export interface SyncResultItem {

@@ -278,11 +278,27 @@ describe("RoomMembersPanel", () => {
     expect(screen.getByText("No users to invite")).toBeInTheDocument();
   });
 
-  it("leave: POSTs /api/v1/chatrooms/:id/leave then calls onClose and onLeft", async () => {
+  it("'Leave room' asks for confirmation first — Cancel sends nothing", async () => {
+    const { onClose } = setup("member");
+    await screen.findByText("Olivia Owner");
+
+    fireEvent.click(screen.getByRole("button", { name: /leave room/i }));
+
+    expect(screen.getByRole("group", { name: /confirm leaving/i })).toBeInTheDocument();
+    expect(postMock).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("button", { name: /leave room/i })).toBeInTheDocument();
+    expect(postMock).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("leave: confirming POSTs /api/v1/chatrooms/:id/leave then calls onClose and onLeft", async () => {
     const { onClose, onLeft } = setup("member");
     await screen.findByText("Olivia Owner");
 
     fireEvent.click(screen.getByRole("button", { name: /leave room/i }));
+    fireEvent.click(screen.getByRole("button", { name: /yes, leave/i }));
 
     await waitFor(() => expect(postMock).toHaveBeenCalledWith(`/api/v1/chatrooms/${ROOM}/leave`));
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
@@ -296,11 +312,25 @@ describe("RoomMembersPanel", () => {
     postMock.mockRejectedValueOnce({ response: { data: { message: "Owner must transfer first" } } });
 
     fireEvent.click(screen.getByRole("button", { name: /leave room/i }));
+    fireEvent.click(screen.getByRole("button", { name: /yes, leave/i }));
 
     await waitFor(() => expect(toastMock).toHaveBeenCalledWith("error", "Owner must transfer first"));
     expect(onClose).not.toHaveBeenCalled();
     expect(onLeft).not.toHaveBeenCalled();
-    expect(screen.getByRole("button", { name: /leave room/i })).toBeEnabled();
+    // Back to the initial button so the user can try again
+    expect(await screen.findByRole("button", { name: /leave room/i })).toBeEnabled();
+  });
+
+  it("the open panel is a labelled dialog and Escape closes it", async () => {
+    const { onClose } = setup("member");
+    await screen.findByText("Olivia Owner");
+
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    expect(dialog).toHaveAccessibleName("Members");
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it("close button calls onClose", async () => {

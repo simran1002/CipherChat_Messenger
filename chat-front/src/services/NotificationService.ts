@@ -1,21 +1,20 @@
 /**
  * Browser notification + sound service.
  *
- * `vibrate` and `actions` are Notification API options that newer lib.dom
- * typings only allow on service-worker notifications, so they are re-added
- * here as an extension of NotificationOptions — runtime behavior unchanged
- * (unsupported options are ignored by the browser).
+ * `vibrate` is a Notification API option that newer lib.dom typings only allow
+ * on service-worker notifications, so it is re-added here as an extension of
+ * NotificationOptions (unsupported options are ignored by the browser).
+ * `actions` is deliberately NOT accepted: Chromium throws a TypeError when it
+ * is passed to `new Notification(...)` outside a service worker, which used to
+ * make every message notification silently fail.
+ *
+ * Permission is never requested at import time — browsers ignore (or
+ * penalise) prompts that don't follow a user gesture. Call
+ * `requestPermission()` from a click handler instead.
  */
-type RichNotificationOptions = NotificationOptions & {
+type RichNotificationOptions = Omit<NotificationOptions, "actions"> & {
   vibrate?: number[];
-  actions?: Array<{ action: string; title: string }>;
 };
-
-interface NotificationClickData {
-  type: string;
-  sender: string;
-  chatroom: string;
-}
 
 class NotificationService {
   permission: NotificationPermission;
@@ -23,10 +22,9 @@ class NotificationService {
   private _audioCtx: AudioContext | null;
 
   constructor() {
-    this.permission = 'default';
+    this.permission = 'Notification' in window ? Notification.permission : 'denied';
     this.soundEnabled = localStorage.getItem('cipherchat-sound') !== 'false';
     this._audioCtx = null;
-    this.init();
   }
 
   private _getAudioCtx(): AudioContext {
@@ -77,18 +75,19 @@ class NotificationService {
     return this.soundEnabled;
   }
 
-  async init(): Promise<void> {
-    if ('Notification' in window) {
-      this.permission = await Notification.requestPermission();
-    }
-  }
-
+  /** Must run from a user gesture (button click) — see the header note. */
   async requestPermission(): Promise<NotificationPermission> {
     if ('Notification' in window) {
       this.permission = await Notification.requestPermission();
       return this.permission;
     }
     return 'denied';
+  }
+
+  /** Current permission, re-read from the browser (it can change in site settings without a prompt). */
+  getPermissionStatus(): NotificationPermission {
+    if ('Notification' in window) this.permission = Notification.permission;
+    return this.permission;
   }
 
   async showNotification(title: string, options: RichNotificationOptions = {}): Promise<Notification | undefined> {
@@ -129,98 +128,13 @@ class NotificationService {
           type: 'message',
           sender: senderName,
           chatroom: chatroomName
-        },
-        actions: [
-          {
-            action: 'view',
-            title: 'View Message'
-          },
-          {
-            action: 'reply',
-            title: 'Reply'
-          }
-        ]
-      }
-    );
-  }
-
-  async showTypingNotification(username: string, chatroomName: string): Promise<Notification | undefined> {
-    return this.showNotification(
-      `${username} is typing...`,
-      {
-        body: `In ${chatroomName}`,
-        tag: `typing-${username}`,
-        requireInteraction: false,
-        silent: true
-      }
-    );
-  }
-
-  async showUserJoinedNotification(username: string, chatroomName: string): Promise<Notification | undefined> {
-    return this.showNotification(
-      `${username} joined the chat`,
-      {
-        body: `Welcome to ${chatroomName}!`,
-        tag: `join-${Date.now()}`,
-        icon: '/logo192.png'
-      }
-    );
-  }
-
-  async showUserLeftNotification(username: string, chatroomName: string): Promise<Notification | undefined> {
-    return this.showNotification(
-      `${username} left the chat`,
-      {
-        body: `User left ${chatroomName}`,
-        tag: `leave-${Date.now()}`,
-        icon: '/logo192.png'
-      }
-    );
-  }
-
-  // Handle notification clicks
-  setupNotificationHandlers(
-    onMessageClick?: (data: NotificationClickData) => void,
-    onReplyClick?: (data: NotificationClickData) => void
-  ): void {
-    if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.addEventListener('message', (event: MessageEvent) => {
-        if (event.data && event.data.type === 'NOTIFICATION_CLICK') {
-          const { action, data } = event.data as { action: string; data: NotificationClickData };
-
-          switch (action) {
-            case 'view':
-              if (onMessageClick) onMessageClick(data);
-              break;
-            case 'reply':
-              if (onReplyClick) onReplyClick(data);
-              break;
-            default:
-              if (onMessageClick) onMessageClick(data);
-              break;
-          }
         }
-      });
-    }
+      }
+    );
   }
 
-  // Check if notifications are supported
   isSupported(): boolean {
     return 'Notification' in window;
-  }
-
-  // Get current permission status
-  getPermissionStatus(): NotificationPermission {
-    return this.permission;
-  }
-
-  // Clear all notifications
-  clearAll(): void {
-    if ('Notification' in window) {
-      // Close all notifications
-      // Note: This is limited by browser security
-      console.log('Notifications cleared');
-    }
   }
 }
 

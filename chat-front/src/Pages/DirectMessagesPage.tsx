@@ -1,5 +1,6 @@
 import { useSocket } from "../contexts/SocketContext";
-import React, { useState, useEffect, useRef, useCallback, type FormEvent } from "react";
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, type FormEvent } from "react";
+import { useNavigate, useParams } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   EnvelopeIcon,
@@ -15,9 +16,13 @@ import {
   TrashIcon,
 } from "@heroicons/react/24/outline";
 import { makeToast } from "../utils/toast";
+import { sendErrorMessage } from "../utils/errorMessages";
+import { bumpConversation, isResultCurrent, sortConversations } from "../utils/dmListHelpers";
 import api, { apiErrorMessage } from "../services/api";
 import e2eeService from "../services/E2EEService";
+import { enqueue as enqueueOffline, drainDms } from "../services/OfflineQueue";
 import { useE2EE, isNoKeysError } from "../hooks/useE2EE";
+import { useDialog } from "../hooks/useDialog";
 import E2EESetupGate from "../components/E2EESetupGate";
 import SafetyNumberModal from "../components/SafetyNumberModal";
 import EncryptionStatusModal from "../components/EncryptionStatusModal";
@@ -92,6 +97,49 @@ interface TypingUser {
 }
 
 const ENCRYPTED_PLACEHOLDER = "🔒 Encrypted message";
+const HISTORY_PAGE_SIZE = 50;
+
+/** Cursor block returned by GET /api/v1/conversations/:id/messages (nextCursor = oldest id on the page). */
+interface DmMessagesCursor {
+  nextCursor: string | null;
+  hasMore: boolean;
+}
+
+/**
+ * Turn raw history rows into UI messages, decrypting envelopes with the
+ * caller's identity. Shared by the initial load and "load earlier" so both
+ * pages go through exactly the same decrypt path.
+ */
+async function normalizeRows(rows: RawDmRow[], conversationId: string, me: string): Promise<DmMessage[]> {
+  return Promise.all(
+    rows.map(async (row): Promise<DmMessage> => {
+      const base = {
+        _id: row.id,
+        type: row.type,
+        clientMessageId: row.clientMessageId,
+        edited: row.edited,
+        userId: row.userId,
+        name: row.user?.name,
+        dp: row.user?.dp,
+        createdAt: row.createdAt,
+      };
+      if (row.type === "e2ee/v1" && row.envelope) {
+        const result = await e2eeService.decrypt(conversationId, row.userId, row.envelope as WireEnvelope, {
+          own: row.userId === me,
+        });
+        return {
+          ...base,
+          message: result.text,
+          envelope: row.envelope,
+          encrypted: true,
+          undecryptable: !result.ok,
+        };
+      }
+      // plaintext-legacy history stays readable; new sends never produce it
+      return { ...base, message: row.message ?? "" };
+    })
+  );
+}
 
 const Avatar = ({ user, size = "w-10 h-10" }: { user: AvatarUser | null | undefined; size?: string }) => {
   if (user?.dp) {
@@ -145,20 +193,54 @@ const DirectMessagesPage = ({}: DirectMessagesPageProps) => {
   const { status: e2eeStatus, refresh: refreshE2EE } = useE2EE();
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const messageListRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // The conversation the user is looking at RIGHT NOW. Async work (history
+  // load, decrypt, upload) compares against this after every await and drops
+  // its result if the user has moved on — see isResultCurrent.
+  const activeConvIdRef = useRef<string | null>(null);
+  // One offline-queue drain at a time (the socket effect re-subscribes on every conversation switch)
+  const drainingRef = useRef(false);
+  // History pagination: cursor = oldest loaded id; hasMore from the server
+  const historyCursorRef = useRef<DmMessagesCursor>({ nextCursor: null, hasMore: false });
+  const [hasOlderMessages, setHasOlderMessages] = useState(false);
+  const [isLoadingOlder, setIsLoadingOlder] = useState(false);
+  // Height of the list before a prepend; the layout effect below restores the viewport offset
+  const scrollAnchorRef = useRef<{ height: number; top: number } | null>(null);
+  // Peer has no published keys: the composer explains instead of sending plaintext
+  const [peerWithoutKeys, setPeerWithoutKeys] = useState<string | null>(null);
+
+  const navigate = useNavigate();
+  const { conversationId: routeConversationId } = useParams<{ conversationId?: string }>();
+  const { ref: newDmDialogRef, dialogProps: newDmDialogProps } = useDialog(
+    () => setShowNewDM(false),
+    "new-dm-title",
+    showNewDM
+  );
 
   useEffect(() => {
     const id = getCurrentUserId();
     if (id) setCurrentUserId(id);
   }, []);
 
-  const loadConversations = useCallback(async () => {
+  // After an older page is prepended, keep the message the user was reading at the same
+  // viewport position (scrollTop grows by exactly the height that was inserted above it).
+  useLayoutEffect(() => {
+    const anchor = scrollAnchorRef.current;
+    const el = messageListRef.current;
+    if (!anchor || !el) return;
+    scrollAnchorRef.current = null;
+    el.scrollTop = anchor.top + (el.scrollHeight - anchor.height);
+  }, [messages]);
+
+  const loadConversations = useCallback(async (opts: { silent?: boolean } = {}) => {
     try {
-      setIsLoadingConvs(true);
+      // silent: refresh in place (a new inbound conversation) without blanking the sidebar
+      if (!opts.silent) setIsLoadingConvs(true);
       const res = await api.get("/api/v1/conversations");
-      const rows = (res.data as RawConversationView[]).map(mapRawConversation);
+      const rows = sortConversations((res.data as RawConversationView[]).map(mapRawConversation));
       // Substitute locally cached decrypted previews for "🔒 Encrypted message"
       const withPreviews = await Promise.all(
         rows.map(async (conv) => {
@@ -186,57 +268,62 @@ const DirectMessagesPage = ({}: DirectMessagesPageProps) => {
 
   useEffect(() => { loadConversations(); }, [loadConversations]);
 
-  /** Update a sidebar row's preview + bump its recency. */
+  /**
+   * Update a sidebar row's preview, bump it to the top, and — when the message
+   * belongs to a conversation this list has never seen (someone wrote to us
+   * first) — pull the list again so the new row appears without a reload.
+   */
+  const conversationsRef = useRef<DmConversation[]>([]);
+  useEffect(() => {
+    conversationsRef.current = conversations;
+  }, [conversations]);
+
   const updateConvPreview = useCallback(
     (conversationId: string, message: string, encrypted: boolean, createdAt: string) => {
-      setConversations((prev) =>
-        prev.map((c) =>
-          c._id === conversationId
-            ? { ...c, lastMessage: { message, encrypted, createdAt }, lastMessageAt: createdAt }
-            : c
-        )
-      );
+      if (!conversationsRef.current.some((c) => c._id === conversationId)) {
+        void loadConversations({ silent: true });
+        return;
+      }
+      setConversations((prev) => bumpConversation(prev, conversationId, { message, encrypted, createdAt }) ?? prev);
     },
-    []
+    [loadConversations]
   );
 
+  const applyHistoryCursor = (cursor: DmMessagesCursor | undefined | null) => {
+    const next = cursor?.nextCursor ?? null;
+    const more = Boolean(cursor?.hasMore && next);
+    historyCursorRef.current = { nextCursor: next, hasMore: more };
+    setHasOlderMessages(more);
+  };
+
   const openConversation = async (conv: ConversationLike) => {
+    const previousId = activeConvIdRef.current;
+    if (previousId === conv._id) return;
+    // Leave the old topic on every switch (not only on Back) so its frames stop arriving here
+    if (previousId && socket) socket.emit("leaveDM", { conversationId: previousId });
+    activeConvIdRef.current = conv._id;
     setActiveConv(conv);
     setMessages([]);
+    setTypingUsers([]);
+    setPeerWithoutKeys(null);
     setShowDmSearch(false);
     setDmSearch("");
+    applyHistoryCursor(null);
     setIsLoadingMsgs(true);
+    if (routeConversationId !== conv._id) navigate(`/messages/${conv._id}`, { replace: true });
+    // Join first: frames that arrive while history loads are reconciled by id, and a
+    // reconnect mid-load replays the join (stompSocket remembers wanted topics).
+    if (socket) socket.emit("joinDM", { conversationId: conv._id });
     try {
-      const res = await api.get(`/api/v1/conversations/${conv._id}/messages`);
+      const res = await api.get(`/api/v1/conversations/${conv._id}/messages`, {
+        params: { limit: HISTORY_PAGE_SIZE },
+      });
       const rows = res.data.messages as RawDmRow[];
       const me = currentUserId || getCurrentUserId() || "";
-      const normalized = await Promise.all(
-        rows.map(async (row): Promise<DmMessage> => {
-          const base = {
-            _id: row.id,
-            type: row.type,
-            clientMessageId: row.clientMessageId,
-            edited: row.edited,
-            userId: row.userId,
-            name: row.user?.name,
-            dp: row.user?.dp,
-            createdAt: row.createdAt,
-          };
-          if (row.type === "e2ee/v1" && row.envelope) {
-            const result = await e2eeService.decrypt(conv._id, row.userId, row.envelope as WireEnvelope, {
-              own: row.userId === me,
-            });
-            return {
-              ...base,
-              message: result.text,
-              envelope: row.envelope,
-              encrypted: true,
-              undecryptable: !result.ok,
-            };
-          }
-          return { ...base, message: row.message ?? "" };
-        })
-      );
+      const normalized = await normalizeRows(rows, conv._id, me);
+      // The user may have opened another conversation while we were decrypting
+      if (!isResultCurrent(activeConvIdRef.current, conv._id)) return;
+      applyHistoryCursor(res.data.cursor as DmMessagesCursor | undefined);
       setMessages(normalized);
       const last = normalized[normalized.length - 1];
       if (last?.encrypted && !last.undecryptable) {
@@ -244,20 +331,52 @@ const DirectMessagesPage = ({}: DirectMessagesPageProps) => {
       }
       setTimeout(() => messagesEndRef.current?.scrollIntoView({ behavior: "smooth" }), 100);
     } catch {
+      if (!isResultCurrent(activeConvIdRef.current, conv._id)) return;
       makeToast("error", "Failed to load messages");
     } finally {
-      setIsLoadingMsgs(false);
+      if (isResultCurrent(activeConvIdRef.current, conv._id)) setIsLoadingMsgs(false);
     }
-    if (socket) {
-      socket.emit("joinDM", { conversationId: conv._id });
+  };
+
+  /** "Load earlier messages": the page before the oldest loaded id, prepended, viewport preserved. */
+  const loadOlderMessages = async () => {
+    const conv = activeConv;
+    const { nextCursor, hasMore } = historyCursorRef.current;
+    if (!conv || !hasMore || !nextCursor || isLoadingOlder) return;
+    setIsLoadingOlder(true);
+    try {
+      const res = await api.get(`/api/v1/conversations/${conv._id}/messages`, {
+        params: { before: nextCursor, limit: HISTORY_PAGE_SIZE },
+      });
+      const rows = res.data.messages as RawDmRow[];
+      const me = currentUserId || getCurrentUserId() || "";
+      const older = await normalizeRows(rows, conv._id, me);
+      if (!isResultCurrent(activeConvIdRef.current, conv._id)) return;
+      applyHistoryCursor(res.data.cursor as DmMessagesCursor | undefined);
+      if (older.length > 0) {
+        const el = messageListRef.current;
+        if (el) scrollAnchorRef.current = { height: el.scrollHeight, top: el.scrollTop };
+        setMessages((prev) => {
+          const known = new Set(prev.map((m) => m._id));
+          return [...older.filter((m) => !known.has(m._id)), ...prev];
+        });
+      }
+    } catch {
+      if (isResultCurrent(activeConvIdRef.current, conv._id)) makeToast("error", "Failed to load earlier messages");
+    } finally {
+      if (isResultCurrent(activeConvIdRef.current, conv._id)) setIsLoadingOlder(false);
     }
   };
 
   const handleBackToList = () => {
     if (activeConv && socket) socket.emit("leaveDM", { conversationId: activeConv._id });
+    activeConvIdRef.current = null;
     setActiveConv(null);
     setMessages([]);
+    setTypingUsers([]);
+    setPeerWithoutKeys(null);
     setShowSafetyModal(false);
+    navigate("/messages", { replace: true });
   };
 
   // Socket events for DMs
@@ -304,7 +423,9 @@ const DirectMessagesPage = ({}: DirectMessagesPageProps) => {
             : previewDmContent(parseDmContent(text));
         updateConvPreview(data.conversationId, previewText, encrypted, data.createdAt);
 
-        if (!activeConv || data.conversationId !== activeConv._id) return;
+        // Checked against the ref, not the closure: decrypt is async, and the user may
+        // have switched conversations while it ran — never append into the new one.
+        if (!isResultCurrent(activeConvIdRef.current, data.conversationId)) return;
 
         const msg: DmMessage = {
           _id: data.id,
@@ -336,8 +457,11 @@ const DirectMessagesPage = ({}: DirectMessagesPageProps) => {
       })();
     };
 
+    // The typing payload carries no conversationId, so filter on the peer of the
+    // open conversation: anyone else typing anywhere must not show up here.
+    const peerId = activeConv?.participant?._id;
     const handleDmTyping = (data: { userId: string; name?: string }) => {
-      if (!activeConv) return;
+      if (!activeConv || !peerId || data.userId !== peerId) return;
       setTypingUsers((prev) => {
         if (prev.find((u) => u.userId === data.userId)) return prev;
         return [...prev, { userId: data.userId, name: data.name }];
@@ -351,24 +475,69 @@ const DirectMessagesPage = ({}: DirectMessagesPageProps) => {
       setTypingUsers((prev) => prev.filter((u) => u.userId !== userId));
     };
 
+    // Content-free notice on the user queue — the only signal for conversations this
+    // tab has not joined. Keeps the sidebar ordered and adds brand-new conversations.
+    const handleDmNotification = (data: { conversationId: string; encrypted: boolean; message: string }) => {
+      if (isResultCurrent(activeConvIdRef.current, data.conversationId)) return; // newDirectMessage handles it
+      updateConvPreview(data.conversationId, data.message, data.encrypted, new Date().toISOString());
+    };
+
+    // Sealed DMs queued while offline go out as soon as the socket is back
+    const handleConnect = () => {
+      if (drainingRef.current) return;
+      drainingRef.current = true;
+      void drainDms(socket, (item, ack) => {
+        if (!item.clientMessageId) return;
+        const cmid = item.clientMessageId;
+        if (ack.ok && ack.messageId) {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.clientMessageId === cmid && m._pending
+                ? { ...m, _id: ack.messageId!, _pending: undefined, _queued: undefined }
+                : m
+            )
+          );
+        } else if (ack.error && ack.error !== "server_error") {
+          makeToast("error", sendErrorMessage(ack.error));
+          setMessages((prev) => prev.filter((m) => !(m._pending && m.clientMessageId === cmid)));
+        }
+      }).finally(() => {
+        drainingRef.current = false;
+      });
+    };
+
     socket.on("newDirectMessage", handleNewDM);
     socket.on("dmUserTyping", handleDmTyping);
     socket.on("dmUserStopTyping", handleDmStopTyping);
+    socket.on("dmNotification", handleDmNotification);
+    socket.on("connect", handleConnect);
+    if (socket.connected) handleConnect();
 
     return () => {
       socket.off("newDirectMessage", handleNewDM);
       socket.off("dmUserTyping", handleDmTyping);
       socket.off("dmUserStopTyping", handleDmStopTyping);
+      socket.off("dmNotification", handleDmNotification);
+      socket.off("connect", handleConnect);
     };
   }, [socket, activeConv, currentUserId, updateConvPreview]);
 
+  /**
+   * Put a failed send's text back in the composer instead of losing it. If the
+   * user already started a new draft, the failed text goes in front of it.
+   */
+  const restoreDraft = (text: string) => {
+    setNewMessage((cur) => (cur.trim() ? `${text} ${cur}` : text));
+  };
+
   /** Emit with a 5s ack timeout; reconcile or drop the optimistic bubble. */
-  const emitDirectMessage = (payload: DirectMessagePayload, clientMessageId: string) => {
+  const emitDirectMessage = (payload: DirectMessagePayload, clientMessageId: string, onFailure?: () => void) => {
     if (!socket) return;
     const onAck = (err: Error | null, ack?: DmMessageAck) => {
       if (err || !ack?.ok || !ack.messageId) {
-        makeToast("error", "Message failed to send");
+        makeToast("error", err ? sendErrorMessage(undefined) : sendErrorMessage(ack?.error));
         setMessages((prev) => prev.filter((m) => !(m._pending && m.clientMessageId === clientMessageId)));
+        onFailure?.();
         return;
       }
       const messageId = ack.messageId;
@@ -402,17 +571,23 @@ const DirectMessagesPage = ({}: DirectMessagesPageProps) => {
 
     const conversationId = activeConv._id;
     const peerId = activeConv.participant?._id ?? "";
+    const peerName = activeConv.participant?.name ?? "This contact";
     const clientMessageId = crypto.randomUUID();
-    // Plaintext only when E2EE is unavailable; a missing participant while
-    // "ready" fails encryption loudly instead of silently downgrading.
-    const useEncryption = e2eeStatus.state === "ready";
+
+    // Never send plaintext. If encryption isn't ready the composer is disabled
+    // (see the input below); this is the belt to that braces.
+    if (e2eeStatus.state !== "ready") {
+      makeToast("error", "Encryption isn't ready on this device — the message was not sent");
+      restoreDraft(text);
+      return;
+    }
 
     const optimistic: DmMessage = {
       _id: `pending-${clientMessageId}`,
-      type: useEncryption ? "e2ee/v1" : "plaintext-legacy",
+      type: "e2ee/v1",
       message: text,
       clientMessageId,
-      encrypted: useEncryption,
+      encrypted: true,
       userId: currentUserId || getCurrentUserId() || "",
       createdAt: new Date().toISOString(),
       _pending: true,
@@ -420,36 +595,51 @@ const DirectMessagesPage = ({}: DirectMessagesPageProps) => {
     setMessages((prev) => [...prev, optimistic]);
     setTimeout(() => messagesEndRef.current?.scrollIntoView({ behavior: "smooth" }), 50);
 
-    if (!useEncryption) {
-      // E2EE unavailable — degrade to legacy plaintext send
-      emitDirectMessage({ conversationId, clientMessageId, message: text }, clientMessageId);
-      updateConvPreview(conversationId, text, false, optimistic.createdAt);
+    const dropOptimistic = () =>
+      setMessages((prev) => prev.filter((m) => m.clientMessageId !== clientMessageId));
+
+    let envelope: Awaited<ReturnType<typeof e2eeService.encrypt>>;
+    try {
+      envelope = await e2eeService.encrypt(conversationId, peerId, text);
+    } catch (err) {
+      dropOptimistic();
+      restoreDraft(text);
+      if (isNoKeysError(err)) {
+        // Peer never published keys. No plaintext fallback: tell the user what to do instead.
+        setPeerWithoutKeys(peerName);
+        makeToast("warning", `${peerName} hasn't enabled encryption yet — they need to open Messages once`);
+      } else {
+        makeToast("error", "Encryption failed — the message was not sent");
+      }
       return;
     }
-
-    try {
-      const envelope = await e2eeService.encrypt(conversationId, peerId, text);
+    if (!isResultCurrent(activeConvIdRef.current, conversationId)) {
+      // Switched conversations mid-encrypt: the sealed envelope still belongs to the old one,
+      // so it goes out there; only the bubble/preview bookkeeping is skipped.
       emitDirectMessage({ conversationId, clientMessageId, envelope }, clientMessageId);
-      void e2eeService.cachePreview(conversationId, text);
-      updateConvPreview(conversationId, text, true, optimistic.createdAt);
-    } catch (err) {
-      if (isNoKeysError(err)) {
-        // Peer never published keys — fall back to legacy plaintext
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.clientMessageId === clientMessageId
-              ? { ...m, type: "plaintext-legacy" as const, encrypted: false }
-              : m
-          )
-        );
-        makeToast("warning", "Sent unencrypted — recipient hasn't enabled encryption yet");
-        emitDirectMessage({ conversationId, clientMessageId, message: text }, clientMessageId);
-        updateConvPreview(conversationId, text, false, optimistic.createdAt);
-      } else {
-        makeToast("error", "Encryption failed");
-        setMessages((prev) => prev.filter((m) => m.clientMessageId !== clientMessageId));
-      }
+      return;
     }
+    setPeerWithoutKeys(null);
+
+    if (!socket.connected) {
+      // Offline: the envelope is already sealed (counter reserved), so it can wait in
+      // IndexedDB and drain on reconnect without touching crypto state again.
+      try {
+        await enqueueOffline({ kind: "dm", targetId: conversationId, clientMessageId, payload: { envelope } });
+        setMessages((prev) =>
+          prev.map((m) => (m.clientMessageId === clientMessageId ? { ...m, _queued: true } : m))
+        );
+      } catch {
+        dropOptimistic();
+        restoreDraft(text);
+        makeToast("error", "You're offline and the message couldn't be queued");
+        return;
+      }
+    } else {
+      emitDirectMessage({ conversationId, clientMessageId, envelope }, clientMessageId, () => restoreDraft(text));
+    }
+    void e2eeService.cachePreview(conversationId, text);
+    updateConvPreview(conversationId, text, true, optimistic.createdAt);
   };
 
   /**
@@ -488,6 +678,11 @@ const DirectMessagesPage = ({}: DirectMessagesPageProps) => {
       return;
     }
     setPendingUpload(null);
+    if (!isResultCurrent(activeConvIdRef.current, conversationId)) {
+      // User moved to another conversation during the upload — do not send it there
+      makeToast("info", `Attachment "${file.name}" was not sent: you switched conversations while it uploaded`);
+      return;
+    }
 
     // Serialized descriptor JSON deliberately skips the typed-text length
     // guard (the composer's maxLength only applies to keyboard input).
@@ -596,6 +791,22 @@ const DirectMessagesPage = ({}: DirectMessagesPageProps) => {
     setShowEncryptionStatus(false);
     makeToast("success", "Double Ratchet is on — your next message here starts a forward-secret session");
   };
+
+  // Deep link (/messages/:conversationId, e.g. from a notification): open that conversation once
+  // the sidebar knows it. A stale id just leaves the inbox showing.
+  useEffect(() => {
+    if (!routeConversationId || isLoadingConvs) return;
+    if (activeConvIdRef.current === routeConversationId) return;
+    const conv = conversations.find((c) => c._id === routeConversationId);
+    if (conv) {
+      void openConversation(conv);
+    } else {
+      makeToast("error", "That conversation isn't in your inbox");
+      navigate("/messages", { replace: true });
+    }
+    // openConversation is a plain function that closes over fresh state on every render
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [routeConversationId, isLoadingConvs, conversations]);
 
   // Cmd/Ctrl+K opens the cross-conversation search — the on-device index already exists per
   // conversation; this only broadens the query, no new indexing.
@@ -762,7 +973,7 @@ const DirectMessagesPage = ({}: DirectMessagesPageProps) => {
         <div className="flex-1 flex flex-col min-w-0">
           {/* DM Header */}
           <div className="bg-gray-800/80 backdrop-blur-sm border-b border-gray-700/50 px-4 py-3 flex items-center gap-3 shrink-0">
-            <button onClick={handleBackToList} className="md:hidden p-2 hover:bg-gray-700 rounded-lg transition-colors">
+            <button onClick={handleBackToList} className="md:hidden p-2 hover:bg-gray-700 rounded-lg transition-colors" aria-label="Back to conversations">
               <ArrowLeftIcon className="w-5 h-5 text-gray-400" />
             </button>
             <Avatar user={activeConv.participant} size="w-9 h-9" />
@@ -873,7 +1084,19 @@ const DirectMessagesPage = ({}: DirectMessagesPageProps) => {
           )}
 
           {/* Messages */}
-          <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-4 space-y-1">
+          <div ref={messageListRef} className="flex-1 overflow-y-auto px-4 sm:px-6 py-4 space-y-1">
+            {!isLoadingMsgs && hasOlderMessages && !isSearching && (
+              <div className="flex justify-center pb-3">
+                <button
+                  type="button"
+                  onClick={() => void loadOlderMessages()}
+                  disabled={isLoadingOlder}
+                  className="text-xs font-medium text-primary-300 border border-primary-500/30 hover:bg-primary-500/10 rounded-full px-3 py-1 disabled:opacity-50 transition-colors"
+                >
+                  {isLoadingOlder ? "Loading earlier messages…" : "Load earlier messages"}
+                </button>
+              </div>
+            )}
             {isLoadingMsgs ? (
               <div className="flex justify-center h-full items-center">
                 <div className="w-8 h-8 border-4 border-primary-400 border-t-transparent rounded-full animate-spin" />
@@ -976,6 +1199,19 @@ const DirectMessagesPage = ({}: DirectMessagesPageProps) => {
 
           {/* Input */}
           <div className="bg-gray-800/80 backdrop-blur-sm border-t border-gray-700/50 p-3 sm:p-4 shrink-0">
+            {!e2eeReady && (
+              // Composer is disabled below: we never fall back to plaintext
+              <p role="status" className="mb-2 px-1 text-xs text-amber-300">
+                Encryption isn't ready on this device, so messages can't be sent yet. Finish the encryption
+                setup above to continue — nothing is ever sent unencrypted.
+              </p>
+            )}
+            {peerWithoutKeys && (
+              <p role="status" className="mb-2 px-1 text-xs text-amber-300">
+                {peerWithoutKeys} hasn't enabled encryption yet — they need to open Messages once. Your
+                message stays in the box until they do.
+              </p>
+            )}
             {pendingUpload && (
               <div className="flex items-center gap-2 mb-2 px-1 text-xs text-gray-400">
                 <div className="w-3.5 h-3.5 border-2 border-primary-400 border-t-transparent rounded-full animate-spin shrink-0" />
@@ -996,7 +1232,7 @@ const DirectMessagesPage = ({}: DirectMessagesPageProps) => {
                 whileTap={{ scale: 0.95 }}
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                disabled={!socket || !!pendingUpload}
+                disabled={!socket || !!pendingUpload || !e2eeReady}
                 className="p-3 bg-gray-700/50 hover:bg-gray-700 border border-gray-600 text-gray-400 hover:text-gray-200 rounded-xl disabled:opacity-30 transition-all"
                 aria-label="Attach file"
                 title="Attach an encrypted file"
@@ -1010,15 +1246,18 @@ const DirectMessagesPage = ({}: DirectMessagesPageProps) => {
                 onChange={(e) => setNewMessage(e.target.value)}
                 onInput={handleTyping}
                 placeholder={`Message ${activeConv.participant?.name}…`}
-                className="flex-1 bg-gray-700/50 border border-gray-600 text-white rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-transparent placeholder-gray-500 transition-all"
+                aria-label={`Message ${activeConv.participant?.name}`}
+                disabled={!e2eeReady}
+                className="flex-1 bg-gray-700/50 border border-gray-600 text-white rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-transparent placeholder-gray-500 disabled:opacity-50 transition-all"
                 maxLength={2000}
               />
               <motion.button
                 whileHover={{ scale: 1.05 }}
                 whileTap={{ scale: 0.95 }}
                 type="submit"
-                disabled={!newMessage.trim() || !socket}
+                disabled={!newMessage.trim() || !socket || !e2eeReady}
                 className="bg-gradient-to-r from-primary-500 to-primary-600 hover:from-primary-600 hover:to-primary-700 text-white p-3 rounded-xl disabled:opacity-30 transition-all shadow-lg shadow-primary-500/20"
+                aria-label="Send message"
               >
                 <PaperAirplaneIcon className="w-5 h-5" />
               </motion.button>
@@ -1046,14 +1285,16 @@ const DirectMessagesPage = ({}: DirectMessagesPageProps) => {
             onClick={() => setShowNewDM(false)}
           >
             <motion.div
+              ref={newDmDialogRef}
+              {...newDmDialogProps}
               initial={{ scale: 0.9, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
               exit={{ scale: 0.9, opacity: 0 }}
-              className="bg-gray-800 border border-gray-700 rounded-2xl w-full max-w-md shadow-2xl"
+              className="bg-gray-800 border border-gray-700 rounded-2xl w-full max-w-md shadow-2xl outline-none"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="p-5 border-b border-gray-700">
-                <h3 className="font-semibold text-white">New Message</h3>
+                <h3 id="new-dm-title" className="font-semibold text-white">New Message</h3>
               </div>
               <div className="p-4">
                 <div className="relative mb-4">
@@ -1117,7 +1358,7 @@ const DirectMessagesPage = ({}: DirectMessagesPageProps) => {
 
   if (e2eeStatus.state === "loading") {
     return (
-      <div className="flex h-[calc(100vh-72px)] bg-gray-900 items-center justify-center">
+      <div className="flex h-[calc(100dvh-72px)] bg-gray-900 items-center justify-center">
         <div className="w-8 h-8 border-4 border-primary-400 border-t-transparent rounded-full animate-spin" />
       </div>
     );
@@ -1125,7 +1366,7 @@ const DirectMessagesPage = ({}: DirectMessagesPageProps) => {
 
   if (e2eeStatus.state === "needs-setup" || e2eeStatus.state === "needs-restore-or-reset") {
     return (
-      <div className="flex h-[calc(100vh-72px)] bg-gray-900">
+      <div className="flex h-[calc(100dvh-72px)] bg-gray-900">
         <E2EESetupGate status={e2eeStatus.state} onReady={refreshE2EE} />
       </div>
     );
@@ -1133,7 +1374,7 @@ const DirectMessagesPage = ({}: DirectMessagesPageProps) => {
 
   if (e2eeStatus.state === "unavailable") {
     return (
-      <div className="flex flex-col h-[calc(100vh-72px)] bg-gray-900">
+      <div className="flex flex-col h-[calc(100dvh-72px)] bg-gray-900">
         <E2EESetupGate status="unavailable" reason={e2eeStatus.reason} onReady={refreshE2EE}>
           {dmUi}
         </E2EESetupGate>
@@ -1141,7 +1382,7 @@ const DirectMessagesPage = ({}: DirectMessagesPageProps) => {
     );
   }
 
-  return <div className="flex h-[calc(100vh-72px)] bg-gray-900">{dmUi}</div>;
+  return <div className="flex h-[calc(100dvh-72px)] bg-gray-900">{dmUi}</div>;
 };
 
 export default DirectMessagesPage;

@@ -170,9 +170,13 @@ const Header = ({ user, onLogout }: HeaderProps) => {
                       onMarkAllRead={() => setNotifications((ns) => ns.map((n) => ({ ...n, read: true })))}
                       onClose={() => setShowNotifs(false)}
                       onItemClick={(n) => {
-                        if (!n.chatroomId) return;
-                        setShowNotifs(false);
-                        navigate(`/chatroom/${n.chatroomId}`);
+                        if (n.chatroomId) {
+                          setShowNotifs(false);
+                          navigate(`/chatroom/${n.chatroomId}`);
+                        } else if (n.conversationId) {
+                          setShowNotifs(false);
+                          navigate(`/messages/${n.conversationId}`);
+                        }
                       }}
                     />
                   )}

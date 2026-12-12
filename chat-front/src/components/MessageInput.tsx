@@ -19,6 +19,7 @@ import { detectSensitiveData } from "./SensitiveDataDetector";
 import api from "../services/api";
 import { makeToast } from "../utils/toast";
 import { stringToColor, getInitials } from "../utils/helpers";
+import { isAiToneEnabled } from "../utils/aiTonePreference";
 import type { ReplyToRef } from "../types";
 
 const MAX_MENTIONS = 10;
@@ -128,6 +129,8 @@ const MessageInput = ({
   const [toneOverride, setToneOverride] = useState<string | null>(null); // user accepted the suggestion
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const toneTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // In-flight tone request; aborted when the draft changes or is sent
+  const toneAbortRef = useRef<AbortController | null>(null);
 
   // ── @mention autocomplete state ────────────────────────────────────────────
   const [mentionMembers, setMentionMembers] = useState<MentionMember[] | null>(null); // null = not fetched yet
@@ -233,16 +236,24 @@ const MessageInput = ({
     const sensitive = detectSensitiveData(value);
     setSensitiveWarning(sensitive);
 
-    // Tone detection after pause (calls backend AI — only if key configured)
+    // Tone detection after a pause. Opt-in only (CC_AI_TONE, see AI Co-Pilot
+    // panel): it posts the draft to the server's model, which the user has to
+    // have agreed to. Read per keystroke so flipping the switch applies at once.
     if (toneTimerRef.current) clearTimeout(toneTimerRef.current);
-    if (value.trim().length > 15) {
+    if (isAiToneEnabled() && value.trim().length > 15) {
       toneTimerRef.current = setTimeout(async () => {
+        toneAbortRef.current?.abort();
+        const controller = new AbortController();
+        toneAbortRef.current = controller;
         try {
-          const res = await api.post("/api/v1/ai/tone", { message: value.trim() });
+          const res = await api.post("/api/v1/ai/tone", { message: value.trim() }, { signal: controller.signal });
+          if (controller.signal.aborted) return;
           if (res.data.tone && res.data.tone !== "neutral") setToneInfo(res.data);
           else setToneInfo(null);
         } catch {
-          // Silently ignore if AI not configured
+          // Aborted (draft changed / sent) or AI not configured — nothing to show
+        } finally {
+          if (toneAbortRef.current === controller) toneAbortRef.current = null;
         }
       }, 1500);
     } else {
@@ -251,6 +262,9 @@ const MessageInput = ({
 
     return () => {
       if (toneTimerRef.current) clearTimeout(toneTimerRef.current);
+      // The draft changed: whatever is in flight describes stale text
+      toneAbortRef.current?.abort();
+      toneAbortRef.current = null;
     };
   }, [value]);
 
@@ -306,6 +320,10 @@ const MessageInput = ({
   };
 
   const handleSubmit = (e: KeyboardEvent<HTMLTextAreaElement> | MouseEvent<HTMLButtonElement>) => {
+    // Sent: a tone verdict for this draft is no longer wanted
+    if (toneTimerRef.current) clearTimeout(toneTimerRef.current);
+    toneAbortRef.current?.abort();
+    toneAbortRef.current = null;
     if (toneOverride) {
       // User chose the AI-suggested softened version
       const fakeEvent = { target: { value: toneOverride } };
@@ -370,7 +388,7 @@ const MessageInput = ({
                 </button>
               </>
             )}
-            <button onClick={() => setToneInfo(null)} className="ml-auto">
+            <button onClick={() => setToneInfo(null)} className="ml-auto" aria-label="Dismiss tone hint">
               <XMarkIcon className="w-3.5 h-3.5 text-gray-600 hover:text-gray-400" />
             </button>
           </motion.div>
@@ -391,7 +409,7 @@ const MessageInput = ({
               <span className="text-xs text-violet-400 font-medium">{replyTo.senderName}</span>
               <p className="text-xs text-gray-400 truncate">{replyTo.preview}</p>
             </div>
-            <button onClick={onCancelReply} className="p-1 hover:bg-gray-700 rounded">
+            <button onClick={onCancelReply} className="p-1 hover:bg-gray-700 rounded" aria-label="Cancel reply">
               <XMarkIcon className="w-4 h-4 text-gray-400" />
             </button>
           </motion.div>
@@ -406,21 +424,21 @@ const MessageInput = ({
         {/* Left toolbar */}
         <div className="flex items-center gap-0.5 shrink-0">
           <button type="button" onClick={() => setShowEmoji((v) => !v)} disabled={disabled}
-            className="p-2 hover:bg-gray-700 rounded-xl text-gray-400 hover:text-yellow-400 transition-colors disabled:opacity-40" title="Emoji">
+            className="p-2 hover:bg-gray-700 rounded-xl text-gray-400 hover:text-yellow-400 transition-colors disabled:opacity-40" title="Emoji" aria-label="Insert emoji" aria-expanded={showEmoji}>
             <FaceSmileIcon className="w-5 h-5" />
           </button>
           <button type="button" onClick={() => fileInputRef.current?.click()} disabled={disabled || uploading}
-            className="p-2 hover:bg-gray-700 rounded-xl text-gray-400 hover:text-blue-400 transition-colors disabled:opacity-40" title="Attach file">
+            className="p-2 hover:bg-gray-700 rounded-xl text-gray-400 hover:text-blue-400 transition-colors disabled:opacity-40" title="Attach file" aria-label="Attach file">
             <PaperClipIcon className="w-5 h-5" />
           </button>
           <button type="button" onClick={handleLocation} disabled={disabled}
-            className="p-2 hover:bg-gray-700 rounded-xl text-gray-400 hover:text-green-400 transition-colors disabled:opacity-40" title="Share location">
+            className="p-2 hover:bg-gray-700 rounded-xl text-gray-400 hover:text-green-400 transition-colors disabled:opacity-40" title="Share location" aria-label="Share location">
             <MapPinIcon className="w-5 h-5" />
           </button>
           <SelfDestructPicker value={expiresIn} onChange={onExpiresInChange} />
           {onOpenAI && (
             <button type="button" onClick={onOpenAI} disabled={disabled}
-              className="p-2 hover:bg-gray-700 rounded-xl text-gray-400 hover:text-violet-400 transition-colors disabled:opacity-40" title="AI Co-Pilot">
+              className="p-2 hover:bg-gray-700 rounded-xl text-gray-400 hover:text-violet-400 transition-colors disabled:opacity-40" title="AI Co-Pilot" aria-label="Open AI Co-Pilot">
               <SparklesIcon className="w-5 h-5" />
             </button>
           )}
@@ -504,12 +522,12 @@ const MessageInput = ({
         {/* Send or mic */}
         {hasText ? (
           <motion.button whileTap={{ scale: 0.88 }} type="button" onClick={handleSubmit} disabled={disabled}
-            className="p-2.5 bg-violet-600 hover:bg-violet-500 rounded-xl text-white transition-all disabled:opacity-40 shrink-0">
+            className="p-2.5 bg-violet-600 hover:bg-violet-500 rounded-xl text-white transition-all disabled:opacity-40 shrink-0" aria-label="Send message">
             <PaperAirplaneIcon className="w-5 h-5" />
           </motion.button>
         ) : (
           <motion.button whileTap={{ scale: 0.88 }} type="button" onClick={() => setShowVoice(true)} disabled={disabled}
-            className="p-2.5 bg-gray-700 hover:bg-violet-600 rounded-xl text-gray-400 hover:text-white transition-all disabled:opacity-40 shrink-0">
+            className="p-2.5 bg-gray-700 hover:bg-violet-600 rounded-xl text-gray-400 hover:text-white transition-all disabled:opacity-40 shrink-0" aria-label="Record voice message">
             <MicrophoneIcon className="w-5 h-5" />
           </motion.button>
         )}

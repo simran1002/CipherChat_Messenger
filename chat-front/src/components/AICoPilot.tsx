@@ -9,6 +9,7 @@ import {
 import api, { apiErrorMessage } from "../services/api";
 import { makeToast } from "../utils/toast";
 import { summarizeRedacted, type TranscriptLine } from "../privacy/redactedSummary";
+import { isAiToneEnabled, setAiToneEnabled } from "../utils/aiTonePreference";
 
 interface AICoPilotProps {
   chatroomId: string | undefined;
@@ -27,6 +28,13 @@ const AICoPilot = ({ chatroomId, transcript, knownNames, onSelectSuggestion, isO
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [loadingSummary, setLoadingSummary] = useState(false);
   const [loadingSuggestions, setLoadingSuggestions] = useState(false);
+  const [toneHints, setToneHints] = useState(() => isAiToneEnabled());
+
+  const toggleToneHints = () => {
+    const next = !toneHints;
+    setAiToneEnabled(next);
+    setToneHints(next);
+  };
 
   const getSummary = async () => {
     setLoadingSummary(true);
@@ -82,7 +90,7 @@ const AICoPilot = ({ chatroomId, transcript, knownNames, onSelectSuggestion, isO
               <SparklesIcon className="w-4 h-4 text-violet-400" />
               <span className="text-sm font-semibold text-white">AI Co-Pilot</span>
             </div>
-            <button onClick={onClose} className="p-1 hover:bg-gray-700 rounded-lg">
+            <button onClick={onClose} className="p-1 hover:bg-gray-700 rounded-lg" aria-label="Close AI Co-Pilot">
               <XMarkIcon className="w-4 h-4 text-gray-400" />
             </button>
           </div>
@@ -153,6 +161,21 @@ const AICoPilot = ({ chatroomId, transcript, knownNames, onSelectSuggestion, isO
               </AnimatePresence>
             </div>
 
+            {/* Tone hints are opt-in: they post the draft to the server while typing */}
+            <label className="flex items-start gap-2.5 pt-3 border-t border-gray-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={toneHints}
+                onChange={toggleToneHints}
+                className="mt-0.5 h-4 w-4 rounded border-gray-600 bg-gray-700 text-violet-500 focus:ring-violet-500"
+              />
+              <span className="min-w-0">
+                <span className="block text-sm text-gray-200">Tone hints while typing</span>
+                <span className="block text-[11px] text-gray-500 leading-snug">
+                  Drafts longer than 15 characters are sent to the server's AI model as you type. Off by default.
+                </span>
+              </span>
+            </label>
           </div>
         </motion.div>
       )}

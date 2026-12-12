@@ -6,7 +6,7 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { motion, AnimatePresence } from "framer-motion";
+import { motion } from "framer-motion";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   PencilIcon,
@@ -20,6 +20,7 @@ import MessageEdit from "./MessageEdit";
 import ReactionPicker from "./ReactionPicker";
 import { stringToColor, getInitials, formatTime, formatDateDivider } from "../utils/helpers";
 import { getApiUrl } from "../services/api";
+import { resolveAttachmentUrl } from "../utils/attachmentUrl";
 import TranslateButton from "./TranslateButton";
 import type { ChatMessage, DeliveryState, ReactionEntry, ReplyToRef } from "../types";
 
@@ -77,26 +78,45 @@ const LocationBubble = ({ lat, lng }: LocationBubbleProps) => {
 };
 
 const FileBubble = ({ msg }: { msg: ChatMessage }) => {
-  const apiBase = getApiUrl();
-  const url = msg.fileUrl?.startsWith("http") ? msg.fileUrl : `${apiBase}${msg.fileUrl}`;
+  // Only our own API's files are embedded; a foreign URL is shown as a link so
+  // opening a room never makes the browser fetch a third-party resource.
+  const { href: url, trusted } = resolveAttachmentUrl(msg.fileUrl, getApiUrl());
 
-  if (msg.type === "image") {
+  if (msg.type === "image" && trusted) {
     return (
       <a href={url} target="_blank" rel="noopener noreferrer">
-        <img src={url} alt={msg.fileName || "Image"} className="max-w-xs rounded-xl hover:opacity-90 transition-opacity" />
+        {/* Fixed-ratio box: the virtualised row keeps its height before the image loads */}
+        <span className="block w-64 max-w-full aspect-[4/3] rounded-xl overflow-hidden bg-black/20">
+          <img
+            src={url}
+            alt={msg.fileName || "Image"}
+            loading="lazy"
+            decoding="async"
+            width={256}
+            height={192}
+            className="w-full h-full object-cover hover:opacity-90 transition-opacity"
+          />
+        </span>
       </a>
     );
   }
-  if (msg.type === "audio") {
-    return <audio src={url} controls className="max-w-xs h-10" />;
+  if (msg.type === "audio" && trusted) {
+    return <audio src={url} controls preload="none" className="max-w-xs h-10" />;
   }
   const sizeKb = msg.fileSize ? `${(msg.fileSize / 1024).toFixed(1)} KB` : "";
   return (
-    <a href={url} download={msg.fileName} className="flex items-center gap-2 px-3 py-2 bg-black/20 rounded-xl hover:bg-black/30 transition-colors max-w-xs">
+    <a
+      href={url}
+      target={trusted ? undefined : "_blank"}
+      rel="noopener noreferrer"
+      download={trusted ? msg.fileName : undefined}
+      className="flex items-center gap-2 px-3 py-2 bg-black/20 rounded-xl hover:bg-black/30 transition-colors max-w-xs"
+    >
       <span className="text-2xl">📎</span>
       <div className="min-w-0">
-        <p className="text-sm truncate">{msg.fileName}</p>
+        <p className="text-sm truncate">{msg.fileName || url}</p>
         {sizeKb && <p className="text-xs opacity-60">{sizeKb}</p>}
+        {!trusted && <p className="text-[10px] opacity-60">External link</p>}
       </div>
     </a>
   );
@@ -145,14 +165,28 @@ const ReplyQuote = ({ replyTo }: { replyTo?: ReplyToRef | null }) => {
 interface DeliveryTickProps {
   msg: ChatMessage;
   deliveryStatus?: Record<string, DeliveryState>;
+  onRetry?: (msg: ChatMessage) => void;
 }
 
 // Delivery tick (WhatsApp-style) ─ only shown on own messages
-const DeliveryTick = ({ msg, deliveryStatus }: DeliveryTickProps) => {
+const DeliveryTick = ({ msg, deliveryStatus, onRetry }: DeliveryTickProps) => {
   const status = msg.clientMessageId ? deliveryStatus?.[msg.clientMessageId] : undefined;
   const hasReaders = msg.readBy && msg.readBy.length > 0;
   const hasDelivered = msg.deliveredTo && msg.deliveredTo.length > 1; // >1 because sender is always in array
 
+  if (status === "failed") {
+    // Resend keeps the same clientMessageId, so a duplicate is impossible server-side
+    return (
+      <button
+        type="button"
+        onClick={() => onRetry?.(msg)}
+        className="text-[10px] font-medium text-red-300 underline underline-offset-2"
+        aria-label="Message failed to send. Tap to retry"
+      >
+        Failed — tap to retry
+      </button>
+    );
+  }
   if (msg._pending || status === "sending") {
     return <span className="text-[10px] opacity-40" title="Sending…">◌</span>;
   }
@@ -201,17 +235,19 @@ interface MessageBubbleProps {
   onReply: (msg: ChatMessage) => void;
   onPin: (messageId: string) => void;
   onReact: (messageId: string, emoji: string) => void;
+  onRetry?: (msg: ChatMessage) => void;
   searchQuery?: string;
   deliveryStatus?: Record<string, DeliveryState>;
 }
 
-const MessageBubble = ({ msg, isOwn, currentUserId, onEdit, onDelete, onReply, onPin, onReact, deliveryStatus }: MessageBubbleProps) => {
-  const [showActions, setShowActions] = useState(false);
+const MessageBubble = ({ msg, isOwn, currentUserId, onEdit, onDelete, onReply, onPin, onReact, onRetry, deliveryStatus }: MessageBubbleProps) => {
   const [showReactionPicker, setShowReactionPicker] = useState(false);
 
   const mentionsMe = Boolean(
     currentUserId && (msg as MentionableMessage).mentions?.includes(currentUserId)
   );
+  // Short label so screen readers can tell the rows apart ("Reply to Alice: hi there…")
+  const actionContext = `${msg.name}: ${(msg.message || msg.fileName || msg.type).slice(0, 40)}`;
 
   return (
     <motion.div
@@ -219,8 +255,7 @@ const MessageBubble = ({ msg, isOwn, currentUserId, onEdit, onDelete, onReply, o
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       className={`flex items-end gap-2 group ${isOwn ? "flex-row-reverse" : "flex-row"}`}
-      onMouseEnter={() => setShowActions(true)}
-      onMouseLeave={() => { setShowActions(false); setShowReactionPicker(false); }}
+      onMouseLeave={() => setShowReactionPicker(false)}
     >
       {/* Avatar on received messages */}
       {!isOwn && <Avatar name={msg.name} dp={msg.dp} size="w-7 h-7" />}
@@ -261,44 +296,46 @@ const MessageBubble = ({ msg, isOwn, currentUserId, onEdit, onDelete, onReply, o
               <TranslateButton text={msg.message} messageId={msg._id} />
             )}
             <span className="text-[10px] opacity-50">{formatTime(msg.createdAt)}</span>
-            {isOwn && <DeliveryTick msg={msg} deliveryStatus={deliveryStatus} />}
+            {isOwn && <DeliveryTick msg={msg} deliveryStatus={deliveryStatus} onRetry={onRetry} />}
           </div>
         </div>
 
         <ReactionsBar reactions={msg.reactions} onToggle={(emoji) => onReact(msg._id, emoji)} />
       </div>
 
-      {/* Action buttons */}
-      <AnimatePresence>
-        {showActions && (
-          <motion.div
-            initial={{ opacity: 0, scale: 0.85 }}
-            animate={{ opacity: 1, scale: 1 }}
-            exit={{ opacity: 0, scale: 0.85 }}
-            className={`flex items-center gap-0.5 self-center ${isOwn ? "flex-row-reverse" : "flex-row"}`}
-          >
-            <button onClick={() => onReply(msg)} title="Reply" className="p-1.5 hover:bg-gray-700 rounded-lg text-gray-400 hover:text-white transition-colors">
-              <ArrowUturnLeftIcon className="w-3.5 h-3.5" />
+      {/*
+        Action buttons: always in the DOM (keyboard users Tab to them, touch
+        devices show them outright); `.msg-actions` in index.css reveals them
+        on hover / focus-within and unconditionally under @media (hover: none).
+        Pending bubbles have no server id yet, so nothing can act on them.
+      */}
+      {!msg._pending && (
+        <div
+          role="toolbar"
+          aria-label={`Actions for message from ${msg.name}`}
+          className={`msg-actions flex items-center gap-0.5 self-center ${isOwn ? "flex-row-reverse" : "flex-row"}`}
+        >
+          <button onClick={() => onReply(msg)} title="Reply" aria-label={`Reply to ${actionContext}`} className="p-1.5 hover:bg-gray-700 rounded-lg text-gray-400 hover:text-white focus-visible:text-white transition-colors">
+            <ArrowUturnLeftIcon className="w-3.5 h-3.5" />
+          </button>
+          <button onClick={() => setShowReactionPicker((v) => !v)} title="React" aria-label={`React to ${actionContext}`} aria-expanded={showReactionPicker} className="p-1.5 hover:bg-gray-700 rounded-lg text-gray-400 hover:text-yellow-400 focus-visible:text-yellow-400 transition-colors">
+            <FaceSmileIcon className="w-3.5 h-3.5" />
+          </button>
+          <button onClick={() => onPin(msg._id)} title={msg.pinned ? "Unpin" : "Pin"} aria-label={`${msg.pinned ? "Unpin" : "Pin"} ${actionContext}`} className="p-1.5 hover:bg-gray-700 rounded-lg text-gray-400 hover:text-violet-400 focus-visible:text-violet-400 transition-colors">
+            <MapPinIcon className="w-3.5 h-3.5" />
+          </button>
+          {isOwn && msg.type === "text" && (
+            <button onClick={() => onEdit(msg._id)} title="Edit" aria-label={`Edit ${actionContext}`} className="p-1.5 hover:bg-gray-700 rounded-lg text-gray-400 hover:text-blue-400 focus-visible:text-blue-400 transition-colors">
+              <PencilIcon className="w-3.5 h-3.5" />
             </button>
-            <button onClick={() => setShowReactionPicker((v) => !v)} title="React" className="p-1.5 hover:bg-gray-700 rounded-lg text-gray-400 hover:text-yellow-400 transition-colors">
-              <FaceSmileIcon className="w-3.5 h-3.5" />
+          )}
+          {isOwn && (
+            <button onClick={() => onDelete(msg)} title="Delete" aria-label={`Delete ${actionContext}`} className="p-1.5 hover:bg-gray-700 rounded-lg text-gray-400 hover:text-red-400 focus-visible:text-red-400 transition-colors">
+              <TrashIcon className="w-3.5 h-3.5" />
             </button>
-            <button onClick={() => onPin(msg._id)} title="Pin" className="p-1.5 hover:bg-gray-700 rounded-lg text-gray-400 hover:text-violet-400 transition-colors">
-              <MapPinIcon className="w-3.5 h-3.5" />
-            </button>
-            {isOwn && msg.type === "text" && (
-              <button onClick={() => onEdit(msg._id)} title="Edit" className="p-1.5 hover:bg-gray-700 rounded-lg text-gray-400 hover:text-blue-400 transition-colors">
-                <PencilIcon className="w-3.5 h-3.5" />
-              </button>
-            )}
-            {isOwn && (
-              <button onClick={() => onDelete(msg)} title="Delete" className="p-1.5 hover:bg-gray-700 rounded-lg text-gray-400 hover:text-red-400 transition-colors">
-                <TrashIcon className="w-3.5 h-3.5" />
-              </button>
-            )}
-          </motion.div>
-        )}
-      </AnimatePresence>
+          )}
+        </div>
+      )}
     </motion.div>
   );
 };
@@ -335,6 +372,8 @@ interface MessageListProps {
   onReply: (msg: ChatMessage) => void;
   onPin: (messageId: string) => void;
   onReact: (messageId: string, emoji: string) => void;
+  /** Resend a bubble whose deliveryStatus is "failed" (same clientMessageId). */
+  onRetry?: (msg: ChatMessage) => void;
   typingUsers: TypingUser[];
   searchQuery?: string;
   deliveryStatus: Record<string, DeliveryState>;
@@ -356,6 +395,7 @@ const MessageList = forwardRef<MessageListHandle, MessageListProps>(({
   onReply,
   onPin,
   onReact,
+  onRetry,
   typingUsers,
   searchQuery,
   deliveryStatus,
@@ -501,6 +541,7 @@ const MessageList = forwardRef<MessageListHandle, MessageListProps>(({
             onReply={onReply}
             onPin={onPin}
             onReact={onReact}
+            onRetry={onRetry}
             searchQuery={searchQuery}
             deliveryStatus={deliveryStatus}
           />

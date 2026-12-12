@@ -68,12 +68,21 @@ export function useMessageDelivery(socket: AppSocket | null, chatroomId: string 
       const payload = { ...data, chatroomId, clientMessageId };
 
       // If socket is offline, persist to IndexedDB and bail
+      // Everything the live send would carry — mentions included, so the
+      // queued copy notifies the same people once it drains.
+      const queuePayload = {
+        message: data.message,
+        replyTo: data.replyTo,
+        expiresIn: data.expiresIn,
+        mentions: data.mentions,
+      };
+
       if (!socket?.connected) {
         await enqueue({
           clientMessageId,
           kind: "chatroom",
           targetId: chatroomId,
-          payload: { message: data.message, replyTo: data.replyTo, expiresIn: data.expiresIn },
+          payload: queuePayload,
         });
         return { queued: true, clientMessageId };
       }
@@ -106,7 +115,7 @@ export function useMessageDelivery(socket: AppSocket | null, chatroomId: string 
                   clientMessageId,
                   kind: "chatroom",
                   targetId: chatroomId,
-                  payload: { message: data.message, replyTo: data.replyTo, expiresIn: data.expiresIn },
+                  payload: queuePayload,
                 }).then(() => {
                   removePending(clientMessageId);
                   resolve({ ok: false, queued: true, clientMessageId });

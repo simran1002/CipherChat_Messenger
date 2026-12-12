@@ -48,6 +48,22 @@ describe("useMessageDelivery", () => {
     expect(res.clientMessageId).toBe(item.clientMessageId);
   });
 
+  it("keeps mentions, replyTo and expiresIn in the offline-queued payload", async () => {
+    const { socket } = makeSocket(false);
+    const { result } = renderHook(() => useMessageDelivery(socket, "room-1"));
+    const replyTo = { messageId: "7", preview: "p", senderName: "Ann" };
+
+    await result.current.send({ message: "hey @Alice", mentions: ["user-a"], replyTo, expiresIn: 60 });
+
+    expect(enqueueMock).toHaveBeenCalledTimes(1);
+    expect(enqueueMock.mock.calls[0][0].payload).toEqual({
+      message: "hey @Alice",
+      mentions: ["user-a"],
+      replyTo,
+      expiresIn: 60,
+    });
+  });
+
   it("resolves ok on a successful ack and clears pending", async () => {
     const { socket, emit } = makeSocket(true);
     emit.mockImplementation((_event, _payload, cb) => {
