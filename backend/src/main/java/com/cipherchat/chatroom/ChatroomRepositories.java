@@ -78,6 +78,12 @@ final class ChatroomRepositories {
 
         long countByChatroomIdAndSequenceNumberGreaterThanAndSenderIdNot(UUID chatroomId, long watermark, UUID senderId);
 
+        /** The newest messages above a watermark that someone else wrote, newest first. */
+        List<Message> findByChatroomIdAndSequenceNumberGreaterThanAndSenderIdNotOrderBySequenceNumberDesc(
+                UUID chatroomId, long watermark, UUID senderId, Limit limit);
+
+        List<Message> findAllByIdInAndChatroomIdIn(Collection<Long> ids, Collection<UUID> chatroomIds);
+
         /**
          * Unread per room for one user in ONE query: messages above the user's watermark (0 when
          * no watermark row exists), not authored by the user. Walks (chatroom_id, sequence_number).

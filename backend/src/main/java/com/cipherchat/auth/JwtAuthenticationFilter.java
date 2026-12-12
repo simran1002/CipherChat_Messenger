@@ -24,23 +24,41 @@ import com.cipherchat.shared.security.AuthenticatedUser;
  * produce the 401, so public endpoints stay reachable and protected ones
  * fail uniformly. A well-formed token that has been revoked is the one case
  * answered here directly: the client must learn it needs a refresh, not a login.
+ *
+ * <p>A personal access token is recognised on the tool endpoint and nowhere else, and yields a principal
+ * whose only authority is that token's read-only scope — not a role. Presented to any other path it is
+ * ignored, so it can never stand in for a session.
  */
 @Component
 public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
+    /** The one path a personal access token is accepted on. */
+    static final String TOOL_ENDPOINT = "/mcp";
+
     private final JwtService jwt;
     private final TokenRevocations revocations;
+    private final PersonalAccessTokens accessTokens;
 
-    public JwtAuthenticationFilter(JwtService jwt, TokenRevocations revocations) {
+    public JwtAuthenticationFilter(JwtService jwt, TokenRevocations revocations, PersonalAccessTokens accessTokens) {
         this.jwt = jwt;
         this.revocations = revocations;
+        this.accessTokens = accessTokens;
     }
 
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
         String header = request.getHeader("Authorization");
-        if (header != null && header.startsWith("Bearer ")) {
+        if (header != null && header.startsWith("Bearer " + PersonalAccessTokens.PREFIX)) {
+            if (TOOL_ENDPOINT.equals(request.getServletPath())) {
+                accessTokens.authenticate(header.substring(7).trim()).ifPresent(user -> {
+                    var auth = new UsernamePasswordAuthenticationToken(
+                            user, null, List.of(new SimpleGrantedAuthority("SCOPE_" + PersonalAccessTokens.SCOPE)));
+                    auth.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
+                    SecurityContextHolder.getContext().setAuthentication(auth);
+                });
+            }
+        } else if (header != null && header.startsWith("Bearer ")) {
             AuthenticatedUser user = jwt.parseAccessToken(header.substring(7).trim()).orElse(null);
             if (user != null) {
                 if (revocations.isRevoked(user)) {

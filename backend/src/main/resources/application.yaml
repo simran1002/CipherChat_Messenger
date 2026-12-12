@@ -177,7 +177,31 @@ cipherchat:
     base-url: ${AI_BASE_URL:}
     model: ${AI_MODEL:}
     api-key: ${AI_API_KEY:}
-    requests-per-minute: 20
+    requests-per-minute: ${AI_REQUESTS_PER_MINUTE:20}
+    # Generations a pod runs at once. A self-hosted model on CPU serves a couple in parallel; a caller that
+    # cannot get a slot within a few seconds is told to retry (503 ai_busy) rather than queued without bound.
+    max-concurrency: ${AI_MAX_CONCURRENCY:2}
+    # Bounds a whole model call, streamed or not. Raise it for a CPU model, which reads a long prompt slowly.
+    request-timeout: ${AI_REQUEST_TIMEOUT:PT120S}
+    # Room text placed in one prompt, in characters (about four per token). Keep it under the model's context.
+    context-chars: ${AI_CONTEXT_CHARS:12000}
+    embedding:
+      # An embeddings-compatible endpoint, usually a second small server. Unset: search stays keyword-only.
+      # The index column is vector(384); a model with another dimension is refused and semantic search stays off.
+      base-url: ${AI_EMBEDDING_BASE_URL:}
+      model: ${AI_EMBEDDING_MODEL:}
+      api-key: ${AI_EMBEDDING_API_KEY:}
+      # Some embedding models want an instruction in front of a search query (never of a document).
+      query-prefix: ${AI_EMBEDDING_QUERY_PREFIX:}
+      # Cosine similarity below which a message is not considered related to a query. Model-specific.
+      min-similarity: ${AI_EMBEDDING_MIN_SIMILARITY:0.5}
+    index:
+      enabled: ${AI_INDEX_ENABLED:true}
+      interval: PT5S
+      batch-size: 32
+      scrub-window: 5000
+      # Most embedded messages a search ranks exactly; a larger scope uses the approximate index.
+      exact-scan-limit: ${AI_INDEX_EXACT_SCAN_LIMIT:50000}
 
 resilience4j:
   circuitbreaker:
@@ -190,18 +214,32 @@ resilience4j:
         wait-duration-in-open-state: 30s
         permitted-number-of-calls-in-half-open-state: 2
         register-health-indicator: true
-        # ai_not_configured is a deployment state, not a provider failure: it must not trip the breaker
-        # (which would turn a clear "set AI_BASE_URL" into a misleading "temporarily unavailable").
+        # Not failures of the model server, so they must not trip the breaker: a request it refused as
+        # invalid (too long for its context), and a reader who closed the stream. "Not configured" never
+        # reaches the breaker at all.
         ignore-exceptions:
+          - com.cipherchat.ai.RequestRejected
+          - com.cipherchat.ai.StreamAborted
           - com.cipherchat.shared.api.ApiException
+      embeddings:
+        sliding-window-type: COUNT_BASED
+        sliding-window-size: 10
+        minimum-number-of-calls: 5
+        failure-rate-threshold: 50
+        wait-duration-in-open-state: 30s
+        permitted-number-of-calls-in-half-open-state: 2
+        register-health-indicator: true
+        ignore-exceptions:
+          - com.cipherchat.ai.RequestRejected
   retry:
     instances:
       llm:
         max-attempts: 2
         wait-duration: 500ms
         retry-exceptions:
-          - org.springframework.web.client.ResourceAccessException
-          - org.springframework.web.client.HttpServerErrorException
+          - com.cipherchat.ai.UpstreamFailure
+        ignore-exceptions:
+          - com.cipherchat.ai.RequestRejected
 
 logging:
   structured:

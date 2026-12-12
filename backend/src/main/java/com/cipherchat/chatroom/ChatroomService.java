@@ -98,6 +98,14 @@ public class ChatroomService {
         return room;
     }
 
+    /** Every room the user may read — public rooms and the private rooms they belong to — as id → name. */
+    @Transactional(readOnly = true)
+    public Map<UUID, String> readableRooms(UUID userId) {
+        Map<UUID, String> out = new java.util.LinkedHashMap<>();
+        for (Chatroom room : rooms.findVisibleTo(userId)) out.put(room.getId(), room.getName());
+        return out;
+    }
+
     /** Non-throwing form of {@link #assertAccess}: for batch callers that report a denied room instead of failing. */
     @Transactional(readOnly = true)
     public boolean canAccess(UUID roomId, UUID userId) {

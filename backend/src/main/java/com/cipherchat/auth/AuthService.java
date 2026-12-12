@@ -60,12 +60,14 @@ public class AuthService {
     private final AuthThrottle throttle;
     private final TokenRevocations revocations;
     private final ApplicationEventPublisher events;
+    private final PersonalAccessTokens accessTokens;
     private final Duration accessTokenTtl;
 
     public AuthService(UserService users, JwtService jwt, RefreshTokenService refreshTokens,
                        RefreshCookie cookie, TwoFactorService twoFactor, AuditPublisher audit,
                        PlatformTransactionManager txManager, AuthThrottle throttle,
-                       TokenRevocations revocations, ApplicationEventPublisher events, SecurityProperties props) {
+                       TokenRevocations revocations, ApplicationEventPublisher events,
+                       PersonalAccessTokens accessTokens, SecurityProperties props) {
         this.throttle = throttle;
         this.users = users;
         this.jwt = jwt;
@@ -76,6 +78,7 @@ public class AuthService {
         this.tx = new TransactionTemplate(txManager);
         this.revocations = revocations;
         this.events = events;
+        this.accessTokens = accessTokens;
         this.accessTokenTtl = props.accessTokenTtl();
     }
 
@@ -180,6 +183,7 @@ public class AuthService {
         users.changePassword(userId, current, next);
         int revoked = refreshTokens.revokeOthers(userId, cookie.read(req).orElse(null));
         revokeAllAccess(userId);
+        accessTokens.revokeAll(userId);          // an agent's token is a credential like any other
         log.info("Password changed userId={} otherSessionsRevoked={}", userId, revoked);
         audit.publish(Audited.of(userId, "user.password_changed", "user", userId.toString(),
                 Map.of("otherSessionsRevoked", revoked), req.getRemoteAddr()));

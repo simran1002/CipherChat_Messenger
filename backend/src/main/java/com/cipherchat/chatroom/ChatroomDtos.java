@@ -162,4 +162,11 @@ public final class ChatroomDtos {
 
     public record SearchResult(List<MessageView> messages, String query) {
     }
+
+    /**
+     * What a user has not read yet in one room: other people's messages above their watermark.
+     * {@code messages} holds the most recent ones (oldest first) when there are more than the cap.
+     */
+    public record UnreadSlice(long unread, long fromSequence, long toSequence, List<MessageView> messages) {
+    }
 }

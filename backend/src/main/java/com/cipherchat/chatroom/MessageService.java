@@ -252,6 +252,34 @@ public class MessageService {
         return out;
     }
 
+    /**
+     * Views of the given messages, in the given order, limited to rooms the user may read. An id the user may
+     * not read (or that no longer exists) is dropped, never reported: callers such as search pass ids that came
+     * from an index, and this is the second, authoritative access check.
+     */
+    @Transactional(readOnly = true)
+    public List<MessageView> viewsReadableBy(UUID userId, List<Long> ids) {
+        if (ids.isEmpty()) return List.of();
+        Collection<UUID> readable = rooms.readableRooms(userId).keySet();
+        if (readable.isEmpty()) return List.of();
+        Map<String, MessageView> byId = views(messages.findAllByIdInAndChatroomIdIn(ids, readable)).stream()
+                .collect(Collectors.toMap(MessageView::id, v -> v));
+        return ids.stream().map(id -> byId.get(String.valueOf(id))).filter(java.util.Objects::nonNull).toList();
+    }
+
+    /** The caller's unread messages in a room: what other people wrote above the caller's read watermark. */
+    @Transactional(readOnly = true)
+    public ChatroomDtos.UnreadSlice unread(UUID roomId, UUID userId, int cap) {
+        rooms.assertAccess(roomId, userId);
+        long watermark = readStates.findById(new RoomReadState.Key(userId, roomId)).map(RoomReadState::getLastReadSequence).orElse(0L);
+        long total = messages.countByChatroomIdAndSequenceNumberGreaterThanAndSenderIdNot(roomId, watermark, userId);
+        if (total == 0) return new ChatroomDtos.UnreadSlice(0, watermark, watermark, List.of());
+        List<Message> newest = new ArrayList<>(messages.findByChatroomIdAndSequenceNumberGreaterThanAndSenderIdNotOrderBySequenceNumberDesc(
+                roomId, watermark, userId, Limit.of(Math.min(Math.max(cap, 1), MAX_PAGE))));
+        java.util.Collections.reverse(newest);
+        return new ChatroomDtos.UnreadSlice(total, newest.getFirst().getSequenceNumber(), newest.getLast().getSequenceNumber(), views(newest));
+    }
+
     @Transactional(readOnly = true)
     public List<MessageView> pinned(UUID roomId, UUID userId) {
         rooms.assertAccess(roomId, userId);

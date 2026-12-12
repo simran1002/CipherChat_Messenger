@@ -11,6 +11,8 @@ import org.springframework.context.annotation.Import;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.ResponseEntity;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.web.client.RestClient;
 import org.testcontainers.DockerClientFactory;
@@ -36,6 +38,22 @@ public abstract class AbstractIntegrationTest {
 
     @LocalServerPort
     protected int port;
+
+    /**
+     * The AI endpoints talk to an in-process stand-in for a model server. Declared here, not on the AI tests,
+     * for the same reason as the properties above: one set of properties, one Spring context, one set of containers.
+     */
+    @DynamicPropertySource
+    static void modelServer(DynamicPropertyRegistry registry) {
+        FakeModelServer fake = FakeModelServer.instance();
+        registry.add("cipherchat.ai.base-url", fake::baseUrl);
+        registry.add("cipherchat.ai.model", () -> FakeModelServer.CHAT_MODEL);
+        registry.add("cipherchat.ai.embedding.base-url", fake::baseUrl);
+        registry.add("cipherchat.ai.embedding.model", () -> FakeModelServer.EMBEDDING_MODEL);
+        registry.add("cipherchat.ai.embedding.min-similarity", () -> 0.45);
+        registry.add("cipherchat.ai.requests-per-minute", () -> 10_000);
+        registry.add("cipherchat.ai.request-timeout", () -> "PT20S");
+    }
 
     static boolean dockerAvailable() {
         try {

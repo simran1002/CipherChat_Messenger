@@ -84,6 +84,9 @@ public class SecurityConfig {
                         .requestMatchers("/ws/**").permitAll()          // authenticated at STOMP CONNECT
                         .requestMatchers("/uploads/**").permitAll()
                         .requestMatchers("/api/v1/admin/**").hasRole("ADMIN")
+                        // External agents: a personal access token only, never a browser session.
+                        .requestMatchers(JwtAuthenticationFilter.TOOL_ENDPOINT)
+                        .hasAuthority("SCOPE_" + PersonalAccessTokens.SCOPE)
                         .anyRequest().authenticated())
                 .exceptionHandling(e -> e
                         .authenticationEntryPoint((req, res, ex) -> problem(res, HttpStatus.UNAUTHORIZED, "unauthorized", "Authentication required."))
