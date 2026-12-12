@@ -17,6 +17,7 @@ Contents
 11. [Transactions, locks and idempotency: the complete list](#11-transactions-locks-and-idempotency)
 12. [Error model](#12-error-model)
 13. [Concurrency and resource limits](#13-concurrency-and-resource-limits)
+14. [Sequence: asking a room, and the semantic index](#14-sequence-asking-a-room-and-the-semantic-index)
 
 ---
 
@@ -553,3 +554,58 @@ Over STOMP the same codes arrive in `Ack.error`; `useMessageDelivery.terminalAck
 | Refresh-token retention | used rows 7 days | Bounds the table; a replay older than that is refused as unknown anyway |
 | `processed_events` retention | a little over Kafka retention | A redelivery older than retention cannot occur |
 | Double Ratchet skipped keys | 1000 per step, 2000 stored | A malicious peer cannot force unbounded key derivation |
+| Model generations | 2 at once per pod (`AI_MAX_CONCURRENCY`), 5 s wait, then `503 ai_busy`; 20 per minute per user | A CPU model serves few; a bounded wait beats an unbounded queue |
+| Model call | 120 s watchdog (`AI_REQUEST_TIMEOUT`); blocking calls retried once, streams never | A reader may already hold half of a streamed answer |
+| Assistant loop | 4 tool rounds, 3 calls per round, tool result clipped to 6,000 characters | A confused model cannot hold a request thread or the model server |
+| Semantic indexer | one leader per tick (advisory lock), 32 messages per batch, 3 s of work per tick | Bounds the transaction that holds the lock; new messages are taken before backfill |
+| Exact vector ranking | up to 50,000 embedded messages in the caller's rooms (`AI_INDEX_EXACT_SCAN_LIMIT`) | Complete recall where it is affordable; the approximate index beyond |
+
+## 14. Sequence: asking a room, and the semantic index
+
+Classes are in `com.cipherchat.ai`. The reference for the endpoints is [AI_PLATFORM.md](AI_PLATFORM.md); the reasons are in [ADR-0016](adr/0016-self-hosted-ai-platform.md).
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as AiPlatformController
+    participant G as AiGate
+    participant R as RoomIntelligence
+    participant S as SemanticIndex
+    participant M as MessageService
+    participant E as EmbeddingClient
+    participant L as LlmClient
+    C->>A: POST /ai/rooms/{id}/ask {question}
+    A->>G: throttle (per user)
+    A->>A: validate, assertAccess(room, caller)
+    A->>R: ask(...)
+    R->>S: search(question, {room}, hybrid)
+    S->>E: embedQuery(question)
+    S->>S: one SQL statement: vector leg (similarity floor) + keyword leg (overlap floor), fused by rank
+    S-->>R: message ids
+    R->>M: viewsReadableBy(caller, ids)
+    Note over R,M: the access check runs again on what came back
+    R-->>C: event: sources
+    alt nothing related
+        R-->>C: event: token ("not found"), no model call
+    else
+        A->>G: acquire a generation slot (per pod), or 503 ai_busy
+        A->>L: stream(system, worked example, fenced numbered messages + question)
+        L-->>C: event: token (written to the response as each arrives)
+        A->>R: citations(answer) ∩ sources
+    end
+    A-->>C: event: done {citations, ms, tokens}
+```
+
+The stream is written on the request's own virtual thread. A reader who disconnects surfaces as a failed write (`StreamAborted`), which stops reading from the model, which stops the generation; it is not counted against the circuit breaker.
+
+**Index maintenance** is a sweep (`SemanticIndex.sweep`, every 5 s on every pod, one leader by `pg_try_advisory_xact_lock`):
+
+| Step | Query shape | Purpose |
+|---|---|---|
+| Tail | newest 5,000 ids with no `message_embeddings` row, newest first | a new message is searchable within seconds, even during a backfill |
+| Scrub | a rolling id window: row missing, `content_hash <> md5(body)`, or vector from another model | backfill, edits, model change and outage recovery are one code path |
+| Embed | only texts whose hash has no vector yet (`embedding_texts`) | a repeated text costs one model call, ever |
+| Link | `insert … select md5(m.body) from messages` for the batch | an edit or delete between read and write cannot store a stale link |
+| End of lap | delete `embedding_texts` rows no message points at | the vector of an edited or deleted message does not linger |
+
+**The assistant** (`Assistant.run`) differs from `ask` in scope and in one step: the search runs across every room the caller can read, before the model is called, and its result is given to the model with the caller's room list; the model may then call the read-only tools in `AiTools`, which are the same methods the `/mcp` endpoint exposes to external agents.

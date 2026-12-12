@@ -71,6 +71,25 @@ Four client-heavy capabilities, each with an ADR that states its limits:
 | **PII redaction in front of the LLM** | the browser replaces names, emails, phones, cards and ids with stable tokens and keeps the map; the gateway re-scans and **fails closed (`422`)**; the answer is rehydrated locally | [ADR-0013](docs/adr/0013-pii-redaction-before-llm.md) |
 | **Delta sync + background flush** | reconnect fetches only messages after the client's per-room sequence cursor, negotiated as CBOR; a service worker drains the offline queue after the tab is closed, safely, because every send is idempotent | [ADR-0014](docs/adr/0014-delta-sync-and-background-flush.md) |
 
+## Room intelligence on your own hardware
+
+Rooms are server-readable by design, so the server can reason over them. It does so with models the operator runs: one Compose overlay starts a small chat model and an embedding model on CPU, and nothing leaves the machine. Direct messages never take part: the server has no plaintext to give a model. Contract and limits: [AI_PLATFORM.md](docs/AI_PLATFORM.md), [ADR-0016](docs/adr/0016-self-hosted-ai-platform.md).
+
+| Capability | What it does | What keeps it honest |
+|---|---|---|
+| **Search by meaning** | `Ctrl+K` searches every room you can read by words and by meaning (pgvector + Postgres full-text, fused by reciprocal rank) | the room filter is part of the query; a similarity floor and a word-overlap floor make "never discussed" return nothing instead of the nearest noise |
+| **Ask a room** | a streamed answer from the room's own messages, each statement followed by the number of the message it rests on | citations are checked against the messages that were retrieved; when nothing related is found, no model is called |
+| **Catch me up** | one digest per unread room: summary, decisions, action items, your mentions | JSON constrained by a schema, then checked anyway: an owner must be a name from the messages; mentions come from the database, not the model |
+| **Assistant** | answers across rooms; the server searches before the model speaks, then the model may use four read-only tools | tools run as the caller; the search is not left to the model's judgement, because a small model skips it |
+| **Writing help** | rewrite, shorten, change tone, fix grammar, translate a draft, with undo | the draft is not stored or logged; this replaced a third-party translation call |
+| **Agents** | the same four tools over the Model Context Protocol at `POST /mcp` | a personal access token that works only on that endpoint, is stored hashed, expires, and dies with a password change |
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.ai.yml up --build   # + chat model and embedding model on CPU
+```
+
+With no model configured every one of these is hidden and the rest of the product is unaffected; keyword search keeps working.
+
 ## The product — one real session
 
 Every shot below comes from a single scripted three-user session against a live
@@ -161,6 +180,7 @@ The unique index on `(conversation_id, sender_id, envelope->>'sessionId', (envel
 | Security | Spring Security, HS256 JWT (15 min), rotating hashed refresh tokens, BCrypt(12), TOTP 2FA, RBAC | [SECURITY.md](docs/SECURITY.md) |
 | Attachments | `local` or S3/MinIO driver; presigned PUT for encrypted blobs | ciphertext never transits the app |
 | Resilience | Resilience4j (LLM client), Kafka DLT, rate limiter fail-open | degrade, don't cascade |
+| AI | self-hosted llama.cpp servers behind the chat-completions and embeddings HTTP API, pgvector, server-sent events, Model Context Protocol | no SDK, no provider in the code; [AI_PLATFORM.md](docs/AI_PLATFORM.md) |
 | Observability | Actuator, Micrometer/Prometheus, ECS JSON logs, `X-Request-Id` | content-free by construction |
 | Frontend | React 18 + Vite + TypeScript + Tailwind; E2EE client in `src/crypto` | unchanged pages; one STOMP adapter |
 | Delivery | Docker (layered, non-root), Compose (+ scale-out), Kubernetes (HPA/PDB/probes), Terraform (AWS), Render blueprint, GitHub Actions | [DEPLOYMENT.md](docs/DEPLOYMENT.md) |
@@ -171,6 +191,7 @@ The unique index on `(conversation_id, sender_id, envelope->>'sessionId', (envel
 docker compose up --build                       # Postgres + Redis + Kafka + backend + frontend → http://localhost:3000
 docker compose -f docker-compose.yml -f docker-compose.scale.yml up --build --scale backend=2   # nginx least_conn → 2 replicas
 docker compose --profile s3 up --build          # + MinIO, uploads via the S3 driver
+docker compose -f docker-compose.yml -f docker-compose.ai.yml up --build   # + self-hosted chat and embedding models (about 1.2 GB of weights on first start)
 ```
 
 Backend from the IDE with dependencies in Docker, and everything about local work: [LOCAL_DEVELOPMENT.md](docs/LOCAL_DEVELOPMENT.md). API reference: `/swagger-ui.html` on a running backend, or [API.md](docs/API.md).
@@ -216,14 +237,16 @@ Every row below was produced in this repository's state, on one Windows 11 lapto
 
 | Claim | Status | Evidence |
 |---|---|---|
-| Backend compiles; unit + Modulith boundary tests | VERIFIED | `./mvnw verify` — 73 unit tests, 0 failures |
-| Integration suites against real Postgres 17, Redis 7, Kafka (Testcontainers) | VERIFIED | `./mvnw verify` — 37 tests in 10 suites, 0 failures, JaCoCo gate met (60 % lines) |
-| End to end: real browsers and hostile clients against the composed stack | VERIFIED | `npm test` in `e2e/` — 34 Playwright tests (17 API, 17 browser), 0 failures, run repeatedly; also 17/17 of the API tests through two replicas behind the load balancer. [docs/TESTING.md](docs/TESTING.md) |
+| Backend compiles; unit + Modulith boundary tests | VERIFIED | `./mvnw verify` — 104 unit tests, 0 failures |
+| Integration suites against real Postgres 17 with pgvector, Redis 7, Kafka (Testcontainers) | VERIFIED | `./mvnw verify` — 75 tests in 13 suites, 0 failures, JaCoCo gate met (60 % lines) |
+| AI platform against a scripted model server: access-scoped retrieval, citations, streaming, digests, tools, MCP tokens | VERIFIED | `AiPlatformIT` (19 tests): a private room's text never reaches a prompt or a result; duplicates are stored as one vector; a deleted message's vector is removed; an access token is refused by the REST API and a session token by `/mcp` |
+| AI platform against the real self-hosted models | VERIFIED | `scripts/verify-ai.py`: 42/42 against the Compose stack with the AI overlay. Answer quality is observed, not asserted: [ADR-0016](docs/adr/0016-self-hosted-ai-platform.md) records what the small model gets wrong |
+| End to end: real browsers and hostile clients against the composed stack | VERIFIED | `npm test` in `e2e/` — 36 Playwright tests (17 API, 19 browser), 0 failures; the one test that needs a chat model skips itself where none is configured; also 17/17 of the API tests through two replicas behind the load balancer. [docs/TESTING.md](docs/TESTING.md) |
 | Exactly-once persistence (same `clientMessageId` twice → one row, `duplicate:true`) | VERIFIED | `MessagingIT`, `StompGatewayIT` |
 | E2EE replay backstop (`(conversation, sender, sessionId, ctr)` reused → `409 replayed_counter`) | VERIFIED | `DirectMessageIT` |
 | STOMP: JWT at CONNECT, ACK + broadcast, outsider `SUBSCRIBE` refused | VERIFIED | `StompGatewayIT` |
 | Kafka: outbox → consumer → one side effect; duplicate event delivery → one row; poison record → DLT; failing side effect retried then dead-lettered | VERIFIED | `KafkaConsumersIT`, `KafkaResilienceIT` |
-| Frontend typecheck, lint, tests, production build | VERIFIED | 206 Vitest tests, 0 lint errors, `tsc`, `vite build` |
+| Frontend typecheck, lint, tests, production build | VERIFIED | 454 Vitest tests, 0 lint errors, `tsc`, `vite build` |
 | Dependency vulnerabilities (frontend lockfile) | VERIFIED | Trivy: 0 HIGH/CRITICAL after upgrading axios and react-router |
 | Secrets in the tree | VERIFIED | Trivy secret scan over every source directory: none; `git grep` for key/credential patterns: none |
 | Backend image builds from an empty cache | VERIFIED | `docker compose build --no-cache backend` — the image builds and runs (every Compose-stack row below ran on it); CI's `images` job builds and scans both images on every push |
@@ -269,10 +292,11 @@ Every row below was produced in this repository's state, on one Windows 11 lapto
 | [SCALABILITY.md](docs/SCALABILITY.md) | target envelope, stateless-replica rule, what scales how, honest limits |
 | [SECURITY.md](docs/SECURITY.md) | auth, authz, input handling, secrets, audit, E2EE server role |
 | [API.md](docs/API.md) | REST + STOMP map; OpenAPI is the source of truth |
+| [AI_PLATFORM.md](docs/AI_PLATFORM.md) | the AI endpoints, streaming events, tools, agent endpoint, semantic index, configuration |
 | [DEPLOYMENT.md](docs/DEPLOYMENT.md) | Render (with the root-cause analysis of the failed deploys), Compose, AWS/Kubernetes |
 | [LOCAL_DEVELOPMENT.md](docs/LOCAL_DEVELOPMENT.md) | run it, test it, environment variables, troubleshooting |
 | [PHASE1_AUDIT.md](docs/PHASE1_AUDIT.md) | what the previous implementation looked like and why it was replaced |
-| [adr/](docs/adr/) | 15 architecture decision records |
+| [adr/](docs/adr/) | 16 architecture decision records |
 
 ## Repository layout
 
@@ -286,13 +310,14 @@ backend/        Java 21 · Spring Boot 4 modular monolith (Maven wrapper include
     gateway/       STOMP endpoint · Redis fan-out · presence gateway
     presence/      online registry · typing · roster
     notification/ audit/ analytics/   Kafka consumers + read APIs
-    upload/ ai/    storage drivers · LLM client (any chat-completions endpoint) behind a circuit breaker
+    upload/        storage drivers
+    ai/            model clients behind circuit breakers · semantic index · ask, digest, compose · assistant · MCP endpoint
   src/main/resources/db/migration/   Flyway schema
   src/test/java/ unit · Modulith boundary · Testcontainers *IT
 chat-front/     React 18 + Vite + TypeScript (E2EE client in src/crypto, STOMP adapter in src/services/stompSocket.ts)
 infrastructure/ kubernetes/ (kustomize) · terraform/ (AWS) · nginx/ (scale-out LB)
 docs/           design docs · adr/ · media/
-docker-compose.yml · docker-compose.scale.yml · render.yaml · .github/workflows/ci.yml
+docker-compose.yml · docker-compose.scale.yml · docker-compose.ai.yml · render.yaml · .github/workflows/ci.yml
 ```
 
 <div align="center">

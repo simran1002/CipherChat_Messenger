@@ -81,6 +81,27 @@ Base path `/api/v1`. Authoritative, always-current reference: **`/v3/api-docs`**
 ### AI — `/ai` (server-readable rooms; DMs only through client-side redaction)
 `POST /rooms/{roomId}/summarize {limit?}` · `POST /rooms/{roomId}/suggest-reply` · `POST /tone {message}` · `POST /summarize-redacted {scope: "room"|"dm", scopeId, policyVersion, transcript: [{who, text}], entityCounts}` — the last takes a transcript the **client** has already decrypted (DMs) and redacted (ADR-0013); the server re-scans it and answers **422 `pii_detected`** if anything survived, 400 `invalid_scope` / `invalid_transcript` / `transcript_too_long` / `line_too_long` on malformed input, and for `scope: "room"` checks the caller's membership of `scopeId`. Every AI endpoint shares the per-user Redis rate bucket; 503 when unconfigured or the circuit is open.
 
+The AI platform — full contract in [AI_PLATFORM.md](AI_PLATFORM.md):
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/status` | which features are usable right now; clients render only those |
+| GET | `/search?q&roomId?&mode=hybrid\|keyword\|semantic&limit` | room messages by words, by meaning, or both; only rooms the caller can read |
+| POST | `/rooms/{roomId}/ask` | `{question}` → `text/event-stream`: `sources`, `token`…, `done {citations}`; an answer built only from that room's messages |
+| POST | `/rooms/{roomId}/summarize/stream` | `{limit?}` → `text/event-stream`: `token`…, `done` |
+| POST | `/catch-up` | `{roomIds?}` → `text/event-stream`: one `room` digest per room (summary, decisions, action items, mentions), then `done` |
+| POST | `/compose` | `{text, action, targetLanguage?}` → `{text}`; rewrite, shorten, formal, friendly, fix, translate |
+| POST | `/assistant` | `{messages}` → `text/event-stream`: `tool`, `sources`, `token`…, `done {citations}`; the server searches the caller's rooms for the message first, then the model may call read-only tools that run as the caller |
+
+### Agents — `POST /mcp` and `/auth/tokens`
+`POST /mcp` (not under `/api/v1`) is a Model Context Protocol endpoint: JSON-RPC 2.0, methods `initialize`, `ping`, `tools/list`, `tools/call`, four read-only tools. It accepts only a personal access token (`Authorization: Bearer ccpat_…`); a session token is 403. The token is accepted nowhere else.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/auth/tokens` | `[{id, name, scopes, createdAt, lastUsedAt, expiresAt}]`, never the secret |
+| POST | `/auth/tokens` | `{name, expiresInDays?}` → 201 `{id, name, token, expiresAt}`; the secret is returned once; 409 `too_many_tokens` at 10 |
+| DELETE | `/auth/tokens/{id}` | 204; effective immediately |
+
 ### Notifications — `/notifications`
 `GET /?limit` · `GET /unread-count` · `POST /{id}/read` · `POST /read-all`.
 

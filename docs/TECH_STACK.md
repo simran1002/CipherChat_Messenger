@@ -23,7 +23,8 @@ Every technology in the repository, what it is used for, and where it lives. Ver
 | jjwt | 0.13.0 | HS256 access tokens (key-pinned) | `JwtService` |
 | BCrypt (Spring Security crypto) | strength 12 | Password hashing | `PasswordEncoder` bean in `SecurityConfig` (`com.cipherchat.auth`) |
 | AWS SDK v2 (S3) | 2.31.30 | Attachment storage driver (`STORAGE_DRIVER=s3`), presigned URLs | `com.cipherchat.upload` |
-| Java `java.net.http` via `RestClient` | JDK | LLM client (chat-completions protocol, vendor-neutral) | `LlmClient` |
+| Java `java.net.http` via `RestClient` | JDK | Chat and embedding clients (chat-completions and embeddings HTTP protocol, streaming included, vendor-neutral; no SDK) | `LlmClient`, `EmbeddingClient` |
+| Model Context Protocol | protocol 2025-06-18 (also 2025-03-26, 2024-11-05) | Read-only tools for external agents over JSON-RPC at `POST /mcp`, implemented directly | `McpController` |
 | Maven Wrapper | wrapper 3.3.4 → Maven 3.9.16 | Reproducible builds; Spotless, JaCoCo, Surefire/Failsafe | `backend/mvnw`, `pom.xml` |
 
 ### Test stack
@@ -44,6 +45,8 @@ Every technology in the repository, what it is used for, and where it lives. Ver
 | Technology | Version | Role |
 |---|---|---|
 | PostgreSQL | 17 | Source of truth; unique indexes enforce exactly-once and E2EE replay rules; expression index for full-text search |
+| pgvector | 0.8.2 (`pgvector/pgvector:0.8.2-pg17` in Compose and tests) | One 384-dimension vector per distinct message text; exact cosine ranking within the caller's rooms, HNSW beyond a bound; optional, the migration skips it where the extension is missing |
+| llama.cpp server | `ghcr.io/ggml-org/llama.cpp:server` (`docker-compose.ai.yml`) | Self-hosted chat model (Qwen2.5-1.5B-Instruct, 4-bit) and embedding model (bge-small-en-v1.5), CPU only; any server speaking the same HTTP API can replace it |
 | Redis | 7 | Coordination only, never authoritative; fails open (dedup) or closed (sequence) by policy |
 | Apache Kafka (KRaft) | 3.9.0 (`apache/kafka` in Compose), MSK 3.7.x in Terraform, Testcontainers' native image in tests | Everything after a message is stored: notifications, audit, analytics; outbox → topics → idempotent consumers → DLT |
 | MinIO (local) / S3 (cloud) | — | Attachment object storage |

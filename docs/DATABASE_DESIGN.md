@@ -82,6 +82,18 @@ The TOTP seed is sealed with AES-256-GCM under a key derived from `SEAL_SECRET` 
 
 `PRIMARY KEY (consumer, event_id)`; `INSERT … ON CONFLICT DO NOTHING` is the idempotency claim (see `KAFKA_DESIGN.md`). Indexed on `processed_at` for the retention sweep.
 
+### `embedding_texts`, `message_embeddings` and `ai_index_state`
+
+Derived data that can be dropped and rebuilt. `embedding_texts(content_hash PK, embedding vector(384), model, created_at)` holds one vector per distinct message text, keyed by the md5 of the text. `message_embeddings(message_id PK → messages ON DELETE CASCADE, chatroom_id, content_hash, embedded_at)` maps each embedded room message to its text; `chatroom_id` is copied from the message so the room filter needs no join to `messages`. A row is stale when its `content_hash` no longer matches the message (it was edited) or its text's `model` is not the configured one. `ai_index_state` is a single row holding the position of the rolling scrub.
+
+The split exists because messages repeat. A vector per message embeds the same text many times and fills the approximate index with identical vectors, which degrades it until it returns only duplicates; a vector per text avoids both. A text row no message points at (after an edit or a delete) is removed at the end of each scrub lap.
+
+The migration creates the two embedding tables only if the `vector` extension is available; without it the application runs with keyword search only. The Compose and test images ship the extension. On a managed Postgres it has to be allowed for the database before the migration runs; if it is enabled later, run the statements of the migration's second block by hand, since an applied migration is not run again.
+
+### `personal_access_tokens`
+
+Credentials for external agents. `token_hash CHAR(64) UNIQUE` is the SHA-256 of the secret, which is high-entropy and random, so a fast hash is sufficient and lookups stay an index probe; the secret itself is never stored. `scopes`, `expires_at` and `last_used_at` are checked or updated on every use.
+
 ## Indexing summary
 
 | Access pattern | Index |
@@ -91,6 +103,7 @@ The TOTP seed is sealed with AES-256-GCM under a key derived from `SEAL_SECRET` 
 | DM history page | `(conversation_id, id)` |
 | sidebar preview per conversation | `DISTINCT ON (conversation_id) … ORDER BY conversation_id, id DESC` on the same index |
 | full-text search in a room | GIN expression index on `to_tsvector('english', body)`, ILIKE fallback for short/non-word queries |
+| search by meaning | exact distance over `message_embeddings (chatroom_id)` ⋈ `embedding_texts` for a bounded scope; HNSW on `embedding_texts.embedding` (cosine) beyond it |
 | expiry sweep | partial index `WHERE expires_at IS NOT NULL` |
 | inbox | partial `(user_id, created_at DESC) WHERE NOT read` |
 | audit by actor / by action | `(actor_id, created_at DESC)`, `(action, created_at DESC)` |

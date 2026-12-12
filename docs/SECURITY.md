@@ -14,6 +14,7 @@ CipherChat is deployed by an organisation for its own people. The adversaries th
 | Sessions | one refresh row = one device; users list and revoke them; password change revokes every *other* device |
 | 2FA | TOTP (RFC 6238, self-implemented, ±1 step), seed sealed with AES-256-GCM under a key derived from `SEAL_SECRET`; 8 single-use BCrypt-hashed backup codes; login with 2FA enabled returns a **scoped pending token** that every API path rejects — the password alone never yields a session |
 | WebSocket | JWT presented in the STOMP `CONNECT` header, never in the URL (proxies log URLs); unauthenticated frames are rejected before routing |
+| Personal access tokens | for external agents: 256 random bits shown once, **stored as SHA-256**, one scope (`mcp:read`), 1 to 365 days, at most 10 per user. Accepted on `POST /mcp` and refused everywhere else; a session JWT is refused on `/mcp`. Revoked individually, and all at once on password change. Creation, revocation and every tool call are audited |
 
 ## Authorization
 
@@ -64,6 +65,16 @@ Rooms are **not** E2EE by design — the AI summarise/suggest features need serv
 ## Data minimisation towards the model provider
 
 `POST /api/v1/ai/summarize-redacted` accepts only a transcript the client has already redacted to tokens (`[PERSON_1]`, `[EMAIL_1]`, …). `PiiGuard` re-scans it and returns `422 pii_detected` before any model call if an email, phone, card (Luhn), government id, record number, IP or URL survived. The audit event records entity counts and the policy version, never text. This narrows what the provider sees; it is not anonymisation: names outside the roster and identifying context are not detected (ADR-0013).
+
+## Models reading room messages
+
+The AI features put room text in front of a language model, which the operator runs ([ADR-0016](adr/0016-self-hosted-ai-platform.md)). Three rules bound what that can expose:
+
+- **Access is decided before retrieval.** The rooms a caller may read are part of the search query; rows that come back pass the same access check as any other read. A model never receives a message its caller could not open. Direct messages are end-to-end encrypted and are never embedded, indexed or prompted with.
+- **A message is data.** Retrieved text is fenced, numbered and described to the model as quotations. This lowers the chance that a message steers the model; it does not prevent it. With the default small model, a planted "ignore previous instructions" line did not change the answer to a specific question, did change the answer to an open one, and shows up as content in summaries.
+- **A steered model can do little.** Its tools only read, only as the caller, and nothing it writes is executed. Citations are checked against what was retrieved. The worst case is a wrong answer shown to the person who asked.
+
+Prompts, answers, search queries and tool arguments are not logged, not audited and not used as metric labels.
 
 ## Local data at rest (browser)
 

@@ -27,6 +27,14 @@ Add MinIO-backed uploads (switches the backend to the S3 driver):
 STORAGE_DRIVER=s3 S3_ENDPOINT=http://minio:9000 S3_PUBLIC_BASE_URL=http://localhost:9000/cipherchat-uploads docker compose --profile s3 up --build
 ```
 
+Self-hosted AI features (search by meaning, ask a room, catch-up, writing help, the assistant):
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.ai.yml up --build
+```
+
+The overlay adds two llama.cpp servers, a chat model and an embedding model, both on CPU. On first start they download about 1.2 GB of weights into the `llm-models` volume; set `AI_MODELS_DIR` to a host folder to keep them somewhere else (for example on another drive). The backend starts indexing existing room messages in the background; `GET /api/v1/ai/status` shows how many are pending. Allow about 2 GB of free memory for the two servers. Without the overlay the AI entry points are hidden and everything else works. `python scripts/verify-ai.py` checks the whole platform against the running models.
+
 Scale-out demo (nginx `least_conn` → 2 replicas):
 
 ```bash
@@ -38,7 +46,7 @@ Then open two browsers, chat, and `docker kill cipherchat-backend-1` (the contai
 ## Option B — backend from the IDE, dependencies in Docker
 
 ```bash
-docker compose up postgres redis kafka        # dependencies only
+docker compose up postgres redis kafka        # dependencies only (Postgres image includes pgvector)
 cd backend
 ./mvnw spring-boot:run                        # or run CipherchatApplication from the IDE
 ```
@@ -116,7 +124,8 @@ python load/connflood.py --sockets 5000 --users 100   # connection density; see 
 | `STORAGE_DRIVER` | local | `local` \| `s3` |
 | `UPLOAD_DIR` / `PUBLIC_BASE_URL` | `./data/uploads` / `http://localhost:8080` | local driver |
 | `S3_BUCKET` / `AWS_REGION` / `S3_ENDPOINT` / `S3_PUBLIC_BASE_URL` | — | s3 driver (credentials from the AWS default chain) |
-| `AI_BASE_URL` / `AI_MODEL` / `AI_API_KEY` | — | AI features via any chat-completions endpoint (Ollama, vLLM, hosted); base URL or model absent → endpoints answer `503 ai_not_configured` |
+| `AI_BASE_URL` / `AI_MODEL` / `AI_API_KEY` | — | AI features via any chat-completions endpoint (llama.cpp, Ollama, vLLM, hosted); base URL or model absent → endpoints answer `503 ai_not_configured` |
+| `AI_EMBEDDING_BASE_URL` / `AI_EMBEDDING_MODEL` | — | search by meaning via any embeddings endpoint returning 384 dimensions; absent → keyword search only. The other AI settings are in [AI_PLATFORM.md](AI_PLATFORM.md#configuration) |
 | `LOG_FORMAT` | plain | `ecs` for JSON logs |
 | `LOG_LEVEL` | INFO | `com.cipherchat` logger |
 | `SPRING_PROFILES_ACTIVE` | — | `prod` tightens secrets/cookies |
@@ -125,6 +134,8 @@ python load/connflood.py --sockets 5000 --users 100   # connection density; see 
 
 - **`Could not find a valid Docker environment`** during `mvnw verify` — Docker is not running; unit tests still pass, ITs are skipped only when using `test`, so either start Docker or run `./mvnw test`.
 - **`FATAL: invalid value for parameter "TimeZone"`** on the first connection — the JDBC driver sends the JVM's default zone and the Alpine Postgres image lacks legacy aliases such as `Asia/Calcutta`. The application pins itself to UTC (`CipherchatApplication.main`, the Dockerfile and the test runners all set `-Duser.timezone=UTC`); if you run the class some other way, pass that flag.
+- **`could not access file "$libdir/vector"`, or search by meaning stays off** — the database is a Postgres without pgvector. The Compose stack and the tests use an image that ships it; on another database install the extension, or leave it: the migration skips the vector tables and keyword search still works.
+- **An existing Compose database after switching Postgres images** — the pgvector image is Debian-based and the earlier one was Alpine, whose collation differs; run `REINDEX DATABASE cipherchat;` once so text indexes match the new collation.
 - **Flyway validate failed / schema mismatch** — the entity and migration disagree; fix the migration (never `ddl-auto: update`).
 - **Kafka topics missing** — check `KAFKA_BOOTSTRAP_SERVERS`; topics are created by the app on boot, not by the broker's auto-create.
 - **STOMP connects then disconnects** — the token in the `CONNECT` header is expired/invalid; the frontend refreshes and reconnects automatically (`connect_error: Invalid token`).

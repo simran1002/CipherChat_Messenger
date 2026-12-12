@@ -17,6 +17,10 @@ AUTH_RATE_LIMIT_PER_15M=1000000 docker compose up -d backend   # optional: many 
 cd e2e && npm ci && npx playwright install chromium && npm test
 python scripts/verify-stack.py --chaos         # + Redis/Kafka failure drills (~9 min, needs `pip install websocket-client`)
 
+# the AI platform against real self-hosted models (first start downloads about 1.2 GB of weights)
+docker compose -f docker-compose.yml -f docker-compose.ai.yml up -d --build --wait
+python scripts/verify-ai.py                    # 42 checks: access-scoped search, cited answers, digests, tools, agent tokens
+
 # two replicas behind the load balancer
 docker compose -f docker-compose.yml -f docker-compose.scale.yml up -d --scale backend=2 --wait
 python scripts/verify-fanout.py                # a message via replica A reaches a subscriber on replica B
@@ -42,7 +46,7 @@ python scripts/verify-failover.py              # SIGKILL the sender's replica mi
 | Delta sync returns only what is missing, as JSON or CBOR | exactly-once › delta sync |
 | Identifiable data that survives client-side redaction is refused before any model call | AI gateway privacy |
 
-**UI project** (`e2e/tests/ui/`, 17 tests, real Chromium, one isolated context per simulated user)
+**UI project** (`e2e/tests/ui/`, 19 tests, real Chromium, one isolated context per simulated user)
 
 | Guarantee | Spec |
 |---|---|
@@ -53,6 +57,8 @@ python scripts/verify-failover.py              # SIGKILL the sender's replica mi
 | ⌘K/Ctrl+K searches every conversation on the device; shredding destroys readable history locally without touching the peer's copy | `direct-messages.spec.ts` |
 | A different account on the same browser — in the same tab, with no reload — never inherits the previous account's keys; the same account keeps its own | `account-isolation.spec.ts` |
 | Room messages reach the other member live and are stored exactly once, in order; a message sent offline is delivered once on reconnect | `chatrooms.spec.ts` |
+| `Ctrl+K` finds a room message by its words, never one from a room the visitor cannot read, and opens the room at it | `room-intelligence.spec.ts` |
+| Asking a room answers from its messages and lists the ones it used (runs only where a chat model is configured) | `room-intelligence.spec.ts` |
 
 ## What running it found
 

@@ -30,7 +30,7 @@ BASE_URL=https://<backend>.onrender.com python scripts/verify-stack.py
 
 ## 2. Docker Compose (single host, staging, demos)
 
-`docker-compose.yml` is the complete stack with health-gated startup; `docker-compose.scale.yml` adds nginx `least_conn` and replicas. See `LOCAL_DEVELOPMENT.md`. For a real host: set `JWT_SECRET`, `SEAL_SECRET`, `DATABASE_PASSWORD`, `CORS_ALLOWED_ORIGINS`, `PUBLIC_BASE_URL`, `COOKIE_SECURE=true`, terminate TLS in front (Caddy/Traefik/nginx), and keep the Postgres volume on durable storage with a backup job. Postgres and Redis are published on `127.0.0.1` only (Kafka's host listener on 29092 and MinIO's ports stay host-wide for IDE tools; bind them the same way on a shared host).
+`docker-compose.yml` is the complete stack with health-gated startup; `docker-compose.scale.yml` adds nginx `least_conn` and replicas; `docker-compose.ai.yml` adds the self-hosted chat and embedding model servers (CPU, about 2 GB of memory; the backend needs no other change, and without it the AI features are simply off). See `LOCAL_DEVELOPMENT.md`. For a real host: set `JWT_SECRET`, `SEAL_SECRET`, `DATABASE_PASSWORD`, `CORS_ALLOWED_ORIGINS`, `PUBLIC_BASE_URL`, `COOKIE_SECURE=true`, terminate TLS in front (Caddy/Traefik/nginx), and keep the Postgres volume on durable storage with a backup job. Postgres and Redis are published on `127.0.0.1` only (Kafka's host listener on 29092 and MinIO's ports stay host-wide for IDE tools; bind them the same way on a shared host).
 
 ## 3. AWS (Kubernetes) — the production shape
 
