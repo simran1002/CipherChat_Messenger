@@ -86,7 +86,7 @@ Events: `room` (one per room, as each completes), then `done`.
   "fromSequence": 376, "toSequence": 412 }
 ```
 
-`mentions` are the unread messages in that slice that mention the caller; they are taken from the stored mention list, not from the model. `owner` is kept only when it is someone who wrote in that slice or a name that appears, capitalised, in those messages (so "Marcus, please send the draft" can be assigned to Marcus); anything else the model offers, including words such as "team" or "everyone", becomes null. A room whose digest fails is reported as a `room` event with `"error": "<code>"` and no summary; the stream carries on with the next room. `done` carries `rooms`, the number of rooms processed.
+`mentions` are the unread messages in that slice that mention the caller; they are taken from the stored mention list, not from the model. `owner` is kept only when it is someone who wrote in that slice or a name that appears, capitalised, in those messages (so "Marcus, please send the draft" can be assigned to Marcus); anything else the model offers, including words such as "team" or "everyone", becomes null. When the owner the model gives wrote a message that asks somebody else by name ("Priya, can you call the office?") and that message shares at least two longer words with the task, the task is given to the person who was asked. A room whose digest fails is reported as a `room` event with `"error": "<code>"` and no summary; the stream carries on with the next room. `done` carries `rooms`, the number of rooms processed.
 
 ### `GET /search`
 

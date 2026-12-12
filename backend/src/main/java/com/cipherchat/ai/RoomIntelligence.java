@@ -245,6 +245,7 @@ public class RoomIntelligence {
         String summary = answer.strip();
         List<String> decisions = new ArrayList<>();
         List<ActionItem> actions = new ArrayList<>();
+        List<Line> lines = slice.messages().stream().filter(RoomIntelligence::isText).map(v -> new Line(v.name(), v.message())).toList();
         Matcher m = JSON_OBJECT.matcher(answer);
         if (m.find()) {
             try {
@@ -255,8 +256,9 @@ public class RoomIntelligence {
                 }
                 for (JsonNode a : root.path("actionItems")) {
                     if (!a.path("text").isString() || a.path("text").asString().isBlank() || actions.size() >= 8) continue;
-                    actions.add(new ActionItem(clip(a.path("text").asString().strip(), 300),
-                            a.path("owner").isString() ? knownName(a.path("owner").asString(), names, said) : null));
+                    String text = clip(a.path("text").asString().strip(), 300);
+                    String owner = a.path("owner").isString() ? knownName(a.path("owner").asString(), names, said) : null;
+                    actions.add(new ActionItem(text, owner == null ? null : addressee(owner, text, lines, names, said)));
                 }
             } catch (RuntimeException notJson) {
                 // A model that ignored the schema: keep its text as the summary rather than failing the room.
@@ -271,6 +273,49 @@ public class RoomIntelligence {
      * addressed in the text (a message that starts with their name). A model must not invent an assignee, and its words for
      * "nobody" are not a name.
      */
+    /** One message as the digest sees it: who wrote it and what it says. */
+    record Line(String name, String text) {
+    }
+
+    // A request addressed by name, at the start of a sentence: a capitalised name, a comma, then can / could / would / will / please.
+    private static final Pattern ADDRESSED = Pattern.compile(
+            "(?:^|[.!?]\\s+)(\\p{Lu}[\\p{L}'-]+(?:\\s\\p{Lu}[\\p{L}'-]+)?),\\s+(?:can|could|would|will|please)\\b");
+    private static final Pattern WORD = Pattern.compile("[\\p{L}\\p{N}]{5,}");
+
+    /**
+     * Who a task belongs to when the model names the person who <em>asked</em>. A small model reads a request
+     * that Elena addressed to Priya and reports that Elena will do it. If the owner the model gave wrote a
+     * message that addresses somebody else by name with a request, and that message is about the same thing as
+     * the task (at least two longer words in common; the closest such message wins), the task goes to the person
+     * addressed. Otherwise the owner stands.
+     */
+    static String addressee(String owner, String action, List<Line> lines, Set<String> names, String said) {
+        Set<String> about = words(action);
+        String best = owner;
+        int most = 1;       // one word in common is a coincidence
+        for (Line line : lines) {
+            if (line.name() == null || !line.name().equalsIgnoreCase(owner)) continue;
+            Matcher m = ADDRESSED.matcher(line.text());
+            if (!m.find()) continue;
+            Set<String> shared = words(line.text());
+            shared.retainAll(about);
+            if (shared.size() <= most) continue;
+            String addressed = knownName(m.group(1), names, said);
+            if (addressed != null && !addressed.equalsIgnoreCase(owner)) {
+                best = addressed;
+                most = shared.size();
+            }
+        }
+        return best;
+    }
+
+    private static Set<String> words(String text) {
+        Set<String> out = new java.util.HashSet<>();
+        Matcher m = WORD.matcher(text.toLowerCase(Locale.ROOT));
+        while (m.find()) out.add(m.group());
+        return out;
+    }
+
     static String knownName(String candidate, Set<String> names, String said) {
         String wanted = candidate.strip().toLowerCase(Locale.ROOT);
         if (wanted.isEmpty() || NOBODY.contains(wanted)) return null;

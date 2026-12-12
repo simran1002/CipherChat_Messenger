@@ -85,6 +85,28 @@ class RoomIntelligenceTest {
     }
 
     @Test
+    void aTaskTheModelGaveToThePersonWhoAskedGoesToThePersonWhoWasAsked() {
+        Set<String> names = Set.of("Elena Vasquez", "Marcus Webb");
+        List<RoomIntelligence.Line> lines = List.of(
+                new RoomIntelligence.Line("Elena Vasquez", "Priya, can you call the harbor master's office before Thursday? They have not answered."),
+                new RoomIntelligence.Line("Elena Vasquez", "Photo desk needs captions for the harbor gallery by 3pm. Marcus, can you take that?"),
+                new RoomIntelligence.Line("Elena Vasquez", "Yes, I will send the embargo reminder to the whole desk."),
+                new RoomIntelligence.Line("Marcus Webb", "I will file the records request for the 2022 contracts today."));
+        String said = String.join("\n", lines.stream().map(RoomIntelligence.Line::text).toList());
+
+        assertThat(RoomIntelligence.addressee("Elena Vasquez", "Call the harbor master's office before Thursday", lines, names, said))
+                .as("asked of Priya, who wrote nothing in this slice").isEqualTo("Priya");
+        assertThat(RoomIntelligence.addressee("Elena Vasquez", "Ensure the harbor gallery photos have captions by 3pm", lines, names, said))
+                .as("the request comes in the second sentence").isEqualTo("Marcus Webb");
+        assertThat(RoomIntelligence.addressee("Elena Vasquez", "Send the embargo reminder to the desk", lines, names, said))
+                .as("her own task: nobody is addressed").isEqualTo("Elena Vasquez");
+        assertThat(RoomIntelligence.addressee("Marcus Webb", "File the records request for the 2022 contracts", lines, names, said))
+                .isEqualTo("Marcus Webb");
+        assertThat(RoomIntelligence.addressee("Elena Vasquez", "Book a venue for the party", lines, names, said))
+                .as("a request about something else does not move an unrelated task").isEqualTo("Elena Vasquez");
+    }
+
+    @Test
     void someoneOnlyAddressedInAMessageCanOwnATask_butWordsForNobodyAndInventedNamesCannot() {
         Set<String> names = Set.of("Priya Sharma");
         String said = "Marcus, please send the draft to O'Neil.\nThanks everyone";

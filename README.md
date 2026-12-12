@@ -90,6 +90,37 @@ docker compose -f docker-compose.yml -f docker-compose.ai.yml up --build   # + c
 
 With no model configured every one of these is hidden and the rest of the product is unaffected; keyword search keeps working.
 
+The four shots below are one signed-in session against that overlay on a laptop CPU: a three-person workspace
+of twenty messages, and whatever the 1.5-billion-parameter model wrote on that run. The timing and token line
+under each answer is the product's own.
+
+<table>
+<tr>
+<td width="50%" valign="top">
+<strong>Catch me up.</strong> One digest per unread room. The mention is read from the database; the owner
+chips are names checked against the messages.<br/><br/>
+<img src="docs/media/screenshots/ai-catch-up.png" alt="Catch-up dialog: a summary, a decision, two action items with owners and the reader's mention for one room, and summaries for two more"/>
+</td>
+<td width="50%" valign="top">
+<strong>Ask a room.</strong> The answer streams in beside the conversation; the numbered chip opens the message
+it rests on, shown underneath as a source.<br/><br/>
+<img src="docs/media/screenshots/ai-ask.png" alt="A room with the co-pilot panel open: a question, a two-sentence answer with a citation chip, and the cited message listed as its source"/>
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<strong>Search by meaning.</strong> "Over budget" finds the message that says "overrun"; the badge says
+whether a hit matched by words, by meaning or both.<br/><br/>
+<img src="docs/media/screenshots/ai-search.png" alt="Command palette searching room messages: the top hit is the dredging overrun message, labelled as a match by meaning"/>
+</td>
+<td width="50%" valign="top">
+<strong>Assistant.</strong> A question with no room named: the server searches first, the answer cites a
+message from a private room the reader belongs to.<br/><br/>
+<img src="docs/media/screenshots/ai-assistant.png" alt="Assistant drawer: a searched-messages line, a one-sentence answer with a citation, and the source message with its room"/>
+</td>
+</tr>
+</table>
+
 ## The product — one real session
 
 Every shot below comes from a single scripted three-user session against a live
@@ -237,7 +268,7 @@ Every row below was produced in this repository's state, on one Windows 11 lapto
 
 | Claim | Status | Evidence |
 |---|---|---|
-| Backend compiles; unit + Modulith boundary tests | VERIFIED | `./mvnw verify` — 104 unit tests, 0 failures |
+| Backend compiles; unit + Modulith boundary tests | VERIFIED | `./mvnw verify` — 105 unit tests, 0 failures |
 | Integration suites against real Postgres 17 with pgvector, Redis 7, Kafka (Testcontainers) | VERIFIED | `./mvnw verify` — 75 tests in 13 suites, 0 failures, JaCoCo gate met (60 % lines) |
 | AI platform against a scripted model server: access-scoped retrieval, citations, streaming, digests, tools, MCP tokens | VERIFIED | `AiPlatformIT` (19 tests): a private room's text never reaches a prompt or a result; duplicates are stored as one vector; a deleted message's vector is removed; an access token is refused by the REST API and a session token by `/mcp` |
 | AI platform against the real self-hosted models | VERIFIED | `scripts/verify-ai.py`: 42/42 against the Compose stack with the AI overlay. Answer quality is observed, not asserted: [ADR-0016](docs/adr/0016-self-hosted-ai-platform.md) records what the small model gets wrong |

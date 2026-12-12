@@ -68,7 +68,7 @@ A CPU model serves a couple of generations at once. A per-pod semaphore admits t
 
 ### 8. Structured output is constrained, then checked anyway
 
-Catch-up digests ask for JSON under a schema the model server enforces during generation. The answer is still parsed defensively (JSON wrapped in prose, truncated JSON, plain prose) and its content is not trusted: an action item's owner is kept only if it is someone who wrote in the summarised slice or a name that appears in those messages, and mentions come from the stored mention list, never from the model.
+Catch-up digests ask for JSON under a schema the model server enforces during generation. The answer is still parsed defensively (JSON wrapped in prose, truncated JSON, plain prose) and its content is not trusted: an action item's owner is kept only if it is someone who wrote in the summarised slice or a name that appears in those messages, and mentions come from the stored mention list, never from the model. One correction is applied on top: the small model reads "Priya, can you call the office?", written by Elena, and reports that Elena will call. On a twenty-message newsroom workspace it did this in at least two of the three rooms that held a request addressed by name. When the owner it gives wrote a message that addresses somebody else by name with a request, and that message shares at least two longer words with the task, the task goes to the person addressed. The rule only ever moves a task between two names that are both in the messages, and it does nothing when the model's wording of the task has drifted too far from the request to match.
 
 ### 9. Tools are read-only and run as the caller
 
