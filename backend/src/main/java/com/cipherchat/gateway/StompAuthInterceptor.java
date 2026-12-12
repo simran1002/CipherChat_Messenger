@@ -17,6 +17,7 @@ import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.stereotype.Component;
 
 import com.cipherchat.auth.JwtService;
+import com.cipherchat.auth.TokenRevocations;
 import com.cipherchat.chatroom.ChatroomService;
 import com.cipherchat.dm.DmService;
 import com.cipherchat.shared.api.ApiException;
@@ -50,11 +51,13 @@ public class StompAuthInterceptor implements ChannelInterceptor {
     static final String APP_PREFIX = "/app/";
 
     private final JwtService jwt;
+    private final TokenRevocations revocations;
     private final ChatroomService rooms;
     private final DmService dms;
 
-    public StompAuthInterceptor(JwtService jwt, ChatroomService rooms, DmService dms) {
+    public StompAuthInterceptor(JwtService jwt, TokenRevocations revocations, ChatroomService rooms, DmService dms) {
         this.jwt = jwt;
+        this.revocations = revocations;
         this.rooms = rooms;
         this.dms = dms;
     }
@@ -81,6 +84,10 @@ public class StompAuthInterceptor implements ChannelInterceptor {
                 : null;
         if (user == null) {
             throw new BadCredentialsException("Invalid or missing token");
+        }
+        if (revocations.isRevoked(user)) {
+            log.warn("CONNECT refused: revoked token userId={}", user.id());
+            throw new BadCredentialsException("Token revoked");
         }
         var auth = new UsernamePasswordAuthenticationToken(user, null, List.of(new SimpleGrantedAuthority("ROLE_" + user.role())));
         auth.setDetails(user);

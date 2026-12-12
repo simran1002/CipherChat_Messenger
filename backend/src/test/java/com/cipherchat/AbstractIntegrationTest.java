@@ -27,7 +27,9 @@ import org.testcontainers.DockerClientFactory;
 // Every IT registers accounts from the same address, so the suite as a whole would drain the per-IP auth
 // bucket (AuthThrottle) long before it finished. The per-IP budget is unit-tested (AuthThrottleTest); the
 // per-account login limit, which is keyed by email digest and unaffected by this, is exercised in AuthThrottleIT.
-@TestPropertySource(properties = "cipherchat.rate-limit.auth-per-15m=1000000")
+// admin-emails: the one address AuthFlowIT registers to exercise the ADMIN path. Declared here rather than on that
+// class because a class-level override would fork a second Spring context (and a second set of containers).
+@TestPropertySource(properties = {"cipherchat.rate-limit.auth-per-15m=1000000", "cipherchat.security.admin-emails=admin-it@it.test"})
 @Import(TestcontainersConfiguration.class)
 @EnabledIf(value = "dockerAvailable", disabledReason = "Docker is required for integration tests")
 public abstract class AbstractIntegrationTest {

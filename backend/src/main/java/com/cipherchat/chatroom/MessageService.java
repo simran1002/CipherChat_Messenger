@@ -68,6 +68,8 @@ public class MessageService {
     private static final Logger log = LoggerFactory.getLogger(MessageService.class);
     private static final int MAX_PAGE = 100;
 
+    /** How long after its commit a message with a lower sequence than the client's cursor is still offered by a delta sync. */
+
     private final Messages messages;
     private final Reactions reactions;
     private final Statuses statuses;
@@ -75,6 +77,7 @@ public class MessageService {
     private final ChatroomService rooms;
     private final UserService users;
     private final MessagePersistence persistence;
+    private final FileUrlPolicy fileUrls;
     private final RedisRateLimiter rateLimiter;
     private final RedisDeduplicator dedup;
     private final RedisSequenceCounter sequences;
@@ -84,7 +87,7 @@ public class MessageService {
     private final double refillPerSecond;
 
     public MessageService(Messages messages, Reactions reactions, Statuses statuses, ReadStates readStates,
-                          ChatroomService rooms, UserService users, MessagePersistence persistence,
+                          ChatroomService rooms, UserService users, MessagePersistence persistence, FileUrlPolicy fileUrls,
                           RedisRateLimiter rateLimiter, RedisDeduplicator dedup, RedisSequenceCounter sequences,
                           ApplicationEventPublisher events, AppMetrics metrics,
                           @org.springframework.beans.factory.annotation.Value("${cipherchat.rate-limit.messages-burst}") int burst,
@@ -96,6 +99,7 @@ public class MessageService {
         this.rooms = rooms;
         this.users = users;
         this.persistence = persistence;
+        this.fileUrls = fileUrls;
         this.rateLimiter = rateLimiter;
         this.dedup = dedup;
         this.sequences = sequences;
@@ -111,12 +115,21 @@ public class MessageService {
         Message draft = new Message(roomId, senderId, Message.Type.text, req.message().trim(), 0, req.clientMessageId());
         if (req.replyTo() != null) draft.replyTo(req.replyTo().messageId(), req.replyTo().preview(), req.replyTo().senderName());
         if (req.expiresIn() != null) draft.expireAt(Instant.now().plusSeconds(req.expiresIn()));
-        if (req.mentions() != null && !req.mentions().isEmpty()) draft.mention(req.mentions().toArray(UUID[]::new));
+        if (req.mentions() != null && !req.mentions().isEmpty()) {
+            // Only members can be mentioned: a stranger's id would otherwise reach the notification consumer,
+            // where a missing user (or a dangling id) fails the insert and poisons the retry cycle.
+            List<UUID> mentionable = rooms.membersAmong(roomId, req.mentions());
+            draft.mention(mentionable.toArray(UUID[]::new));
+        }
         return sendDraft(senderId, roomId, draft);
     }
 
     public SendResult sendFile(UUID senderId, UUID roomId, SendFileMessageRequest req) {
         if (req.type() == Message.Type.text) throw ApiException.badRequest("invalid_message", "Use the text endpoint for text.");
+        boolean attachment = req.type() != Message.Type.location;
+        if ((attachment || req.fileUrl() != null) && !fileUrls.allows(req.fileUrl())) {
+            throw ApiException.badRequest("invalid_file_url", "fileUrl must point at a file uploaded to this server.");
+        }
         Message draft = new Message(roomId, senderId, req.type(), req.message(), 0, req.clientMessageId());
         draft.attachFile(req.fileUrl(), req.fileName(), req.mimeType(), req.fileSize());
         draft.locate(req.lat(), req.lng());
@@ -143,14 +156,19 @@ public class MessageService {
             }
         }
 
+        // Checked here, not by the foreign key: a dangling or cross-room reply is a client error, not a 500.
+        if (draft.getReplyToId() != null
+                && messages.findById(draft.getReplyToId()).filter(m -> m.getChatroomId().equals(roomId)).isEmpty()) {
+            throw ApiException.badRequest("invalid_reply", "The message being replied to does not exist in this room.");
+        }
+
         UserView sender = users.require(senderId);
         var sample = metrics.start();
-        long seq = sequences.next(roomId, () -> messages.maxSequence(roomId));
-        Message toSave = withSequence(draft, seq);
-
         Message saved;
         try {
-            saved = persistence.persist(toSave, sender.name());
+            // The sequence is allocated inside the persisting transaction, under the room's lock — see MessagePersistence.
+            saved = persistence.persist(roomId, () -> sequences.next(roomId, () -> messages.maxSequence(roomId)),
+                    seq -> withSequence(draft, seq), sender.name());
         } catch (DataIntegrityViolationException e) {
             // The DB backstop caught a race the Redis layer missed: same client id (or, if the
             // counter was ever wrong, same sequence slot). Resolve to the existing row.
@@ -163,7 +181,7 @@ public class MessageService {
             }
             metrics.failed();
             metrics.stop(sample);
-            log.error("Sequence slot collision roomId={} seq={} — counter drifted from DB", roomId, seq, e);
+            log.error("Sequence slot collision roomId={} — counter drifted from DB", roomId, e);
             throw new IllegalStateException("Could not persist message", e);
         }
         metrics.sent();
@@ -215,6 +233,7 @@ public class MessageService {
                 out.add(new ChatroomDtos.RoomDelta(roomId.toString(), List.of(), 0, false, true));
                 continue;
             }
+            // "Everything after the cursor" is complete: rows of a room commit in sequence order (MessagePersistence).
             List<Message> rows = messages.findByChatroomIdAndSequenceNumberGreaterThanOrderBySequenceNumberAsc(
                     roomId, cursor.getValue(), Limit.of(maxPerRoom + 1));
             boolean more = rows.size() > maxPerRoom;
@@ -270,10 +289,14 @@ public class MessageService {
         log.info("Message deleted messageId={} by={}", messageId, userId);
     }
 
+    /** Pinning is a member action: reading a public room does not make a visitor one of its curators. */
     @Transactional
     public boolean togglePin(long messageId, UUID userId) {
         Message m = load(messageId);
         rooms.assertAccess(m.getChatroomId(), userId);
+        if (rooms.roleOf(m.getChatroomId(), userId).isEmpty()) {
+            throw ApiException.forbidden("not_member", "Only members can pin messages in this room.");
+        }
         m.togglePin();
         events.publishEvent(new MessagePinned(UUID.randomUUID(), Instant.now(), m.getChatroomId(), messageId, m.isPinned()));
         return m.isPinned();
@@ -303,7 +326,8 @@ public class MessageService {
     public int markRead(UUID roomId, UUID userId, Long upToSequence) {
         rooms.assertAccess(roomId, userId);
         long upTo = upToSequence != null ? upToSequence : messages.maxSequence(roomId);
-        int marked = statuses.markReadUpTo(roomId, userId, upTo);
+        long previous = readStates.findById(new RoomReadState.Key(userId, roomId)).map(RoomReadState::getLastReadSequence).orElse(0L);
+        int marked = upTo > previous ? statuses.markReadBetween(roomId, userId, previous, upTo) : 0;
         readStates.advance(userId, roomId, upTo);
         events.publishEvent(new MessageRead(UUID.randomUUID(), Instant.now(), roomId, userId, upTo));
         return marked;
@@ -311,7 +335,17 @@ public class MessageService {
 
     @Transactional
     public void markDelivered(long messageId, UUID userId) {
+        markDelivered(messageId, userId, null);
+    }
+
+    /** {@code claimedRoomId}, when the client states one, must be the message's room — a receipt is scoped to it. */
+    @Transactional
+    public void markDelivered(long messageId, UUID userId, UUID claimedRoomId) {
         Message m = load(messageId);
+        if (claimedRoomId != null && !m.getChatroomId().equals(claimedRoomId)) {
+            throw ApiException.notFound("message_not_found", "Message not found.");
+        }
+        rooms.assertAccess(m.getChatroomId(), userId);
         statuses.markDelivered(messageId, userId);
         events.publishEvent(new MessageDelivered(UUID.randomUUID(), Instant.now(), m.getChatroomId(), messageId, userId));
     }

@@ -80,7 +80,7 @@ public class StompController {
 
     @MessageMapping("/rooms/delivered")
     public void delivered(@Valid @Payload Delivered frame, StompPrincipal principal) {
-        messages.markDelivered(frame.messageId(), principal.user().id());
+        messages.markDelivered(frame.messageId(), principal.user().id(), frame.chatroomId());
     }
 
     // ── direct messages ──────────────────────────────────────────────────────

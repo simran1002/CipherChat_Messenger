@@ -4,6 +4,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
@@ -19,8 +22,9 @@ public final class WsPayloads {
 
     // client → server (/app/…)
 
+    /** Same bounds as the REST {@code SendMessageRequest}: one send contract regardless of transport. */
     public record RoomSend(@NotNull UUID chatroomId, @NotBlank @Size(max = 2000) String message, UUID clientMessageId,
-                           ReplyRef replyTo, Integer expiresIn, @Size(max = 10) List<UUID> mentions) {
+                           @Valid ReplyRef replyTo, @Min(5) @Max(604800) Integer expiresIn, @Size(max = 10) List<UUID> mentions) {
     }
 
     public record RoomRef(@NotNull UUID chatroomId) {

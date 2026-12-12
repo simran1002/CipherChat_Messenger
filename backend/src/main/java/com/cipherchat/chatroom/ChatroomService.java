@@ -111,6 +111,15 @@ public class ChatroomService {
         return members.findByKeyChatroomIdAndKeyUserId(roomId, userId).map(ChatroomMember::getRole);
     }
 
+    /** The subset of {@code userIds} who are members of the room — one query, order preserved. */
+    @Transactional(readOnly = true)
+    public List<UUID> membersAmong(UUID roomId, Collection<UUID> userIds) {
+        if (userIds.isEmpty()) return List.of();
+        Set<UUID> present = members.findAllByKeyChatroomIdAndKeyUserIdIn(roomId, userIds).stream()
+                .map(ChatroomMember::getUserId).collect(Collectors.toSet());
+        return userIds.stream().distinct().filter(present::contains).toList();
+    }
+
     /** Public rooms: participation = membership. Idempotent. */
     public void ensureMembership(UUID roomId, UUID userId) {
         if (members.findByKeyChatroomIdAndKeyUserId(roomId, userId).isEmpty()) {

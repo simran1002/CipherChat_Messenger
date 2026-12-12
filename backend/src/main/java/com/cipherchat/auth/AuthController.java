@@ -80,9 +80,9 @@ public class AuthController {
     }
 
     @PostMapping("/logout")
-    @Operation(summary = "Revoke this session's refresh token")
+    @Operation(summary = "Revoke this session's refresh token and its access token")
     public MessageResponse logout(HttpServletRequest req, HttpServletResponse res) {
-        auth.logout(CurrentUser.find().map(AuthenticatedUser::id).orElse(null), req, res);
+        auth.logout(CurrentUser.find().orElse(null), req, res);
         return new MessageResponse("Logged out.");
     }
 

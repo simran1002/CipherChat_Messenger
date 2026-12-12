@@ -30,6 +30,8 @@ public class AsyncConfig implements AsyncConfigurer {
 
     /** Bean name of the executor reserved for socket fan-out; never shared with externalization. */
     public static final String FANOUT_EXECUTOR = "fanoutExecutor";
+    /** Bean name of the default {@code @Async} executor (Modulith listeners, externalization). */
+    public static final String EVENTS_EXECUTOR = "eventsExecutor";
 
     private final int maxThreads;
     private final int queueCapacity;
@@ -45,20 +47,31 @@ public class AsyncConfig implements AsyncConfigurer {
      * executor so a Kafka stall in externalization can never delay a live broadcast.
      */
     @Bean(FANOUT_EXECUTOR)
-    public Executor fanoutExecutor() {
-        return build("fanout-", Math.min(8, maxThreads), Math.max(8, maxThreads / 2), queueCapacity);
+    public ThreadPoolTaskExecutor fanoutExecutor() {
+        return build("fanout-", Math.max(8, maxThreads / 2), queueCapacity);
+    }
+
+    /** A bean (not built inline in {@link #getAsyncExecutor}) so the container drains it on graceful shutdown. */
+    @Bean(EVENTS_EXECUTOR)
+    public ThreadPoolTaskExecutor eventsExecutor() {
+        return build("events-", maxThreads, queueCapacity);
     }
 
     @Override
     public Executor getAsyncExecutor() {
-        return build("events-", Math.min(16, maxThreads), maxThreads, queueCapacity);
+        return eventsExecutor();
     }
 
-    private static ThreadPoolTaskExecutor build(String prefix, int core, int max, int queue) {
+    /**
+     * Core = max: a {@code ThreadPoolExecutor} only grows past its core size once the queue is FULL, so
+     * with a 50 000-slot queue a smaller core was the real ceiling and "max" was never reached. Idle core
+     * threads still time out, so the pool shrinks to nothing between bursts.
+     */
+    private static ThreadPoolTaskExecutor build(String prefix, int threads, int queue) {
         ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
         executor.setThreadNamePrefix(prefix);
-        executor.setCorePoolSize(core);
-        executor.setMaxPoolSize(max);
+        executor.setCorePoolSize(threads);
+        executor.setMaxPoolSize(threads);
         executor.setQueueCapacity(queue);
         executor.setAllowCoreThreadTimeOut(true);
         executor.setKeepAliveSeconds(30);
@@ -66,7 +79,6 @@ public class AsyncConfig implements AsyncConfigurer {
         executor.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy());
         executor.setWaitForTasksToCompleteOnShutdown(true);
         executor.setAwaitTerminationSeconds(10);
-        executor.initialize();
         return executor;
     }
 }

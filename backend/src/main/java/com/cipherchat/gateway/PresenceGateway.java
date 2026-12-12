@@ -15,9 +15,11 @@ import org.springframework.validation.annotation.Validated;
 import org.springframework.web.socket.messaging.SessionConnectedEvent;
 import org.springframework.web.socket.messaging.SessionDisconnectEvent;
 
+import com.cipherchat.chatroom.ChatroomService;
 import com.cipherchat.gateway.StompAuthInterceptor.StompPrincipal;
 import com.cipherchat.gateway.WsPayloads.RoomRef;
 import com.cipherchat.presence.PresenceService;
+import com.cipherchat.shared.api.ApiException;
 import com.cipherchat.shared.infra.AppMetrics;
 import com.cipherchat.user.PresenceStatus;
 import com.cipherchat.user.UserService;
@@ -37,15 +39,17 @@ public class PresenceGateway {
 
     private final PresenceService presence;
     private final UserService users;
+    private final ChatroomService rooms;
     private final RedisFanout fanout;
     private final SimpMessagingTemplate simp;
     private final RosterBroadcaster roster;
     private final AppMetrics metrics;
 
-    public PresenceGateway(PresenceService presence, UserService users, RedisFanout fanout,
+    public PresenceGateway(PresenceService presence, UserService users, ChatroomService rooms, RedisFanout fanout,
                            SimpMessagingTemplate simp, RosterBroadcaster roster, AppMetrics metrics) {
         this.presence = presence;
         this.users = users;
+        this.rooms = rooms;
         this.fanout = fanout;
         this.simp = simp;
         this.roster = roster;
@@ -92,6 +96,7 @@ public class PresenceGateway {
     @MessageMapping("/rooms/typing")
     public void typing(@Valid @Payload RoomRef frame, StompPrincipal principal) {
         UUID userId = principal.user().id();
+        if (!canAccess(frame.chatroomId(), userId)) return;
         presence.typingStarted(frame.chatroomId(), userId);
         String name = users.find(userId).map(u -> u.name()).orElse("");
         fanout.toRoom(frame.chatroomId(), "userTyping",
@@ -100,9 +105,20 @@ public class PresenceGateway {
 
     @MessageMapping("/rooms/stopTyping")
     public void stopTyping(@Valid @Payload RoomRef frame, StompPrincipal principal) {
+        if (!canAccess(frame.chatroomId(), principal.user().id())) return;
         presence.typingStopped(frame.chatroomId(), principal.user().id());
         fanout.toRoom(frame.chatroomId(), "userStopTyping",
                 Map.of("userId", principal.getName(), "chatroomId", frame.chatroomId().toString()));
+    }
+
+    /** Typing frames from outside the room are dropped silently — not worth an error frame, but never relayed. */
+    private boolean canAccess(UUID roomId, UUID userId) {
+        try {
+            rooms.assertAccess(roomId, userId);
+            return true;
+        } catch (ApiException denied) {
+            return false;
+        }
     }
 
     @EventListener

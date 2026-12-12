@@ -27,4 +27,11 @@ public record UserView(
             return new Summary(u.getId(), u.getName(), u.getDp());
         }
     }
+
+    /** The directory row: enough to find a person and start a DM (email is how people are looked up), nothing about their account. */
+    public record DirectoryEntry(UUID id, String name, String email, String dp) {
+        static DirectoryEntry of(User u) {
+            return new DirectoryEntry(u.getId(), u.getName(), u.getEmail(), u.getDp());
+        }
+    }
 }

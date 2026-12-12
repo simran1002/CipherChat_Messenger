@@ -126,6 +126,9 @@ cipherchat:
     # Key for sealing TOTP seeds at rest (AES-256-GCM). Separate from the JWT key.
     seal-secret: ${SEAL_SECRET:dev-only-seal-secret-change-me-please-32-chars!!}
     cookie-secure: ${COOKIE_SECURE:false}
+    # Comma-separated emails granted ADMIN (at registration, or at next login for an existing account).
+    # The only way to obtain the role; empty = no admins.
+    admin-emails: ${ADMIN_EMAILS:}
   cors:
     allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:3000,http://localhost:5173,http://127.0.0.1:3000,http://127.0.0.1:5173}
   rate-limit:
@@ -187,6 +190,10 @@ resilience4j:
         wait-duration-in-open-state: 30s
         permitted-number-of-calls-in-half-open-state: 2
         register-health-indicator: true
+        # ai_not_configured is a deployment state, not a provider failure: it must not trip the breaker
+        # (which would turn a clear "set AI_BASE_URL" into a misleading "temporarily unavailable").
+        ignore-exceptions:
+          - com.cipherchat.shared.api.ApiException
   retry:
     instances:
       llm:

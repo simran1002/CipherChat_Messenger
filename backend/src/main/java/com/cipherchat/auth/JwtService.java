@@ -20,7 +20,8 @@ import io.jsonwebtoken.security.Keys;
 /**
  * HS256 access tokens (short-lived) and scoped 2FA-pending tokens.
  *
- * <p>An access token is exactly {sub, email, role, iat, exp}. A pending
+ * <p>An access token is exactly {sub, email, role, jti, iat, exp}; {@code jti} is a random id so a
+ * single token can be revoked before it expires (see {@link TokenRevocations}). A pending
  * token additionally carries {@code scope=2fa-pending}, and
  * {@link #parseAccessToken} rejects <em>any</em> token bearing a scope claim
  * — so the token issued after a correct password but before the second
@@ -45,6 +46,7 @@ public class JwtService {
         Instant now = Instant.now();
         return Jwts.builder()
                 .subject(user.id().toString())
+                .id(UUID.randomUUID().toString())
                 .claim("email", user.email())
                 .claim("role", user.role())
                 .issuedAt(Date.from(now))
@@ -67,7 +69,8 @@ public class JwtService {
     /** Empty for expired, tampered, malformed — or scoped — tokens. */
     public Optional<AuthenticatedUser> parseAccessToken(String token) {
         return parse(token).filter(c -> c.get(SCOPE) == null).map(c ->
-                new AuthenticatedUser(UUID.fromString(c.getSubject()), c.get("email", String.class), c.get("role", String.class)));
+                new AuthenticatedUser(UUID.fromString(c.getSubject()), c.get("email", String.class), c.get("role", String.class),
+                        c.getId(), c.getIssuedAt() == null ? null : c.getIssuedAt().toInstant()));
     }
 
     public Optional<UUID> parseTwoFactorPendingToken(String token) {

@@ -49,6 +49,8 @@ final class ChatroomRepositories {
 
         List<ChatroomMember> findAllByKeyUserIdAndKeyChatroomIdIn(UUID userId, Collection<UUID> chatroomIds);
 
+        List<ChatroomMember> findAllByKeyChatroomIdAndKeyUserIdIn(UUID chatroomId, Collection<UUID> userIds);
+
         @Modifying
         @Query("delete from ChatroomMember m where m.key.chatroomId = :room and m.key.userId = :user")
         int remove(@Param("room") UUID chatroomId, @Param("user") UUID userId);
@@ -126,17 +128,23 @@ final class ChatroomRepositories {
                 nativeQuery = true)
         int markDelivered(@Param("msg") long messageId, @Param("user") UUID userId);
 
-        /** Read receipts for every message in the room up to a sequence, except the reader's own. */
+        /**
+         * Read receipts for the room's messages above {@code above} and up to {@code upTo} inclusive, except the
+         * reader's own. Bounded below by the reader's previous watermark: without it every read re-upserted a
+         * row for the whole room history.
+         */
         @Modifying
         @Query(value = """
                 insert into message_status (message_id, user_id, delivered_at, read_at)
                 select m.id, :user, now(), now() from messages m
-                where m.chatroom_id = :room and m.sender_id <> :user and m.sequence_number <= :upTo
+                where m.chatroom_id = :room and m.sender_id <> :user
+                  and m.sequence_number > :above and m.sequence_number <= :upTo
                 on conflict (message_id, user_id) do update
                     set read_at = coalesce(message_status.read_at, excluded.read_at),
                         delivered_at = coalesce(message_status.delivered_at, excluded.delivered_at)""",
                 nativeQuery = true)
-        int markReadUpTo(@Param("room") UUID chatroomId, @Param("user") UUID userId, @Param("upTo") long upToSequence);
+        int markReadBetween(@Param("room") UUID chatroomId, @Param("user") UUID userId,
+                            @Param("above") long aboveSequence, @Param("upTo") long upToSequence);
     }
 
     interface ReadStates extends JpaRepository<RoomReadState, RoomReadState.Key> {

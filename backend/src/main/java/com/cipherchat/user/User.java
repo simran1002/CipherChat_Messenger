@@ -96,6 +96,7 @@ public class User {
     public Instant getUpdatedAt() { return updatedAt; }
 
     public void rename(String name) { this.name = name; }
+    public void setRole(Role role) { this.role = role; }
     public void setBio(String bio) { this.bio = bio; }
     public void setDp(String dp) { this.dp = dp; }
     public void changePassword(String newHash) { this.passwordHash = newHash; }

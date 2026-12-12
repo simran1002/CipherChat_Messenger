@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+import jakarta.validation.Valid;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
@@ -70,7 +71,7 @@ public final class ChatroomDtos {
     public record SendMessageRequest(
             @NotBlank @Size(max = 2000) String message,
             UUID clientMessageId,
-            ReplyRef replyTo,
+            @Valid ReplyRef replyTo,
             /** seconds until self-destruct; null = never */
             @Min(5) @Max(604800) Integer expiresIn,
             @Size(max = 10) List<UUID> mentions) {
@@ -86,7 +87,7 @@ public final class ChatroomDtos {
             Double lat,
             Double lng,
             UUID clientMessageId,
-            ReplyRef replyTo) {
+            @Valid ReplyRef replyTo) {
     }
 
     public record EditMessageRequest(@NotBlank @Size(max = 2000) String message) {

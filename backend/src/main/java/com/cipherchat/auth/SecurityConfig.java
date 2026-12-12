@@ -76,7 +76,10 @@ public class SecurityConfig {
                 .authorizeHttpRequests(a -> a
                         .requestMatchers("/api/v1/auth/register", "/api/v1/auth/login", "/api/v1/auth/login/2fa",
                                 "/api/v1/auth/refresh", "/api/v1/auth/logout").permitAll()
-                        .requestMatchers("/actuator/health/**", "/actuator/prometheus", "/actuator/info").permitAll()
+                        .requestMatchers("/actuator/health/**", "/actuator/info").permitAll()
+                        // Scraped in-cluster by Prometheus; production should restrict this path at the ingress.
+                        .requestMatchers("/actuator/prometheus").permitAll()
+                        .requestMatchers("/actuator/**").hasRole("ADMIN")
                         .requestMatchers("/v3/api-docs/**", "/swagger-ui/**", "/swagger-ui.html").permitAll()
                         .requestMatchers("/ws/**").permitAll()          // authenticated at STOMP CONNECT
                         .requestMatchers("/uploads/**").permitAll()
@@ -103,7 +106,7 @@ public class SecurityConfig {
         return source;
     }
 
-    private static void problem(HttpServletResponse res, HttpStatus status, String code, String detail) throws java.io.IOException {
+    static void problem(HttpServletResponse res, HttpStatus status, String code, String detail) throws java.io.IOException {
         res.setStatus(status.value());
         res.setContentType(MediaType.APPLICATION_PROBLEM_JSON_VALUE);
         res.getWriter().write("""

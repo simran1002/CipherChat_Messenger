@@ -57,12 +57,17 @@ final class Totp {
 
     /** Accepts the current step and one either side (±30s of authenticator clock skew). */
     static boolean verify(String secret, String code, Instant now) {
-        if (code == null || !code.matches("\\d{6}")) return false;
+        return matchingStep(secret, code, now).isPresent();
+    }
+
+    /** The time step the code was generated for, when it matches — the unit a replay guard must remember. */
+    static java.util.OptionalLong matchingStep(String secret, String code, Instant now) {
+        if (code == null || !code.matches("\\d{6}")) return java.util.OptionalLong.empty();
         long step = now.getEpochSecond() / STEP_SECONDS;
         for (long s = step - 1; s <= step + 1; s++) {
-            if (constantTimeEquals(code(secret, s), code)) return true;
+            if (constantTimeEquals(code(secret, s), code)) return java.util.OptionalLong.of(s);
         }
-        return false;
+        return java.util.OptionalLong.empty();
     }
 
     private static boolean constantTimeEquals(String a, String b) {

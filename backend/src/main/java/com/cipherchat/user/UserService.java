@@ -1,14 +1,19 @@
 package com.cipherchat.user;
 
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -21,19 +26,30 @@ import com.cipherchat.shared.api.ApiException;
 /**
  * The user module's public API. Other modules resolve identities through
  * this service (and only this service) — they never touch {@link UserRepository}.
+ *
+ * <p>ADMIN is granted by configuration only ({@code cipherchat.security.admin-emails}): at
+ * registration, and again at login for an existing account, so the list can change without
+ * recreating accounts. Nothing in the API can grant it.
  */
 @Service
 @Transactional
 public class UserService {
 
+    private static final Logger log = LoggerFactory.getLogger(UserService.class);
+    static final int DIRECTORY_MAX_PAGE = 50;
+
     private final UserRepository users;
     private final PasswordEncoder passwordEncoder;
     private final TransactionTemplate tx;
+    private final Set<String> adminEmails;
 
-    public UserService(UserRepository users, PasswordEncoder passwordEncoder, PlatformTransactionManager txManager) {
+    public UserService(UserRepository users, PasswordEncoder passwordEncoder, PlatformTransactionManager txManager,
+                       @Value("${cipherchat.security.admin-emails:}") String adminEmails) {
         this.users = users;
         this.passwordEncoder = passwordEncoder;
         this.tx = new TransactionTemplate(txManager);
+        this.adminEmails = Arrays.stream(adminEmails == null ? new String[0] : adminEmails.split(","))
+                .map(String::trim).map(String::toLowerCase).filter(s -> !s.isEmpty()).collect(Collectors.toSet());
     }
 
     /**
@@ -47,7 +63,11 @@ public class UserService {
             throw ApiException.conflict("email_taken", "User with this email already exists.");
         }
         String hash = passwordEncoder.encode(rawPassword);
-        User user = tx.execute(status -> users.save(new User(name.trim(), email.trim(), hash)));
+        User user = tx.execute(status -> {
+            User fresh = new User(name.trim(), email.trim(), hash);
+            if (isConfiguredAdmin(fresh.getEmail())) fresh.setRole(User.Role.ADMIN);
+            return users.save(fresh);
+        });
         return UserView.of(user);
     }
 
@@ -62,7 +82,21 @@ public class UserService {
         String hash = user.map(User::getPasswordHash)
                 .orElse("$2a$12$C6UzMDM.H6dfI/f/IKcEeO7yCeSwcZfEzrQ9nzfrX9mZyUZY3H4uK"); // dummy hash
         boolean ok = passwordEncoder.matches(rawPassword, hash);
-        return ok ? user.map(UserView::of) : Optional.empty();
+        if (!ok) return Optional.empty();
+        User found = user.orElseThrow();
+        if (found.getRole() != User.Role.ADMIN && isConfiguredAdmin(found.getEmail())) {
+            return Optional.ofNullable(tx.execute(status -> {
+                User managed = load(found.getId());
+                managed.setRole(User.Role.ADMIN);
+                log.info("User promoted to ADMIN by configuration userId={}", managed.getId());
+                return UserView.of(managed);
+            }));
+        }
+        return Optional.of(UserView.of(found));
+    }
+
+    private boolean isConfiguredAdmin(String email) {
+        return adminEmails.contains(email.toLowerCase());
     }
 
     @Transactional(readOnly = true)
@@ -97,9 +131,14 @@ public class UserService {
                 .collect(Collectors.toMap(User::getId, UserView::of, (a, b) -> a));
     }
 
+    /** Directory page for the DM picker: name/email prefix search, at most {@link #DIRECTORY_MAX_PAGE} rows. */
     @Transactional(readOnly = true)
-    public List<UserView> directoryExcluding(UUID callerId) {
-        return users.findAllByIdNotOrderByNameAsc(callerId).stream().map(UserView::of).toList();
+    public List<UserView.DirectoryEntry> directory(UUID callerId, String query, int limit, int offset) {
+        int size = Math.min(Math.max(limit, 1), DIRECTORY_MAX_PAGE);
+        String term = query == null ? "" : query.trim().toLowerCase();
+        // Escape LIKE metacharacters so a search for "%" or "_" is literal.
+        String pattern = term.isEmpty() ? "" : term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%";
+        return users.directory(callerId, pattern, size, Math.max(offset, 0)).stream().map(UserView.DirectoryEntry::of).toList();
     }
 
     public UserView updateProfile(UUID id, String name, String bio, String dp) {

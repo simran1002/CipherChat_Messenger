@@ -1,15 +1,19 @@
 package com.cipherchat.auth;
 
 import java.security.SecureRandom;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.UUID;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataAccessException;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -20,6 +24,11 @@ import com.cipherchat.shared.api.ApiException;
  * TOTP enrollment and verification. Enrollment is two-step — a live code
  * must prove the authenticator actually works before anything is enforced —
  * so a mis-scanned QR can never lock an account.
+ *
+ * <p>A TOTP code is valid for its 30-second step plus one step of skew either side, which is
+ * long enough for a shoulder-surfed or phished code to be replayed. The accepted step is
+ * therefore remembered in Redis for 90 s and refused a second time (fails open: the code
+ * budget in {@link AuthThrottle} still bounds an attacker while Redis is down).
  */
 @Service
 @Transactional
@@ -30,6 +39,7 @@ public class TwoFactorService {
     private static final int BACKUP_CODE_COUNT = 8;
     private static final String BACKUP_ALPHABET = "23456789ABCDEFGHJKMNPQRSTVWXYZ"; // no 0/O/1/I
     private static final SecureRandom RANDOM = new SecureRandom();
+    static final Duration USED_STEP_TTL = Duration.ofSeconds(90);
 
     public record VerifyResult(boolean ok, boolean usedBackupCode, int backupCodesLeft) {
         static final VerifyResult FAIL = new VerifyResult(false, false, 0);
@@ -38,11 +48,13 @@ public class TwoFactorService {
     private final TwoFactorRepository repo;
     private final SecretBox secretBox;
     private final PasswordEncoder passwordEncoder;
+    private final StringRedisTemplate redis;
 
-    public TwoFactorService(TwoFactorRepository repo, SecretBox secretBox, PasswordEncoder passwordEncoder) {
+    public TwoFactorService(TwoFactorRepository repo, SecretBox secretBox, PasswordEncoder passwordEncoder, StringRedisTemplate redis) {
         this.repo = repo;
         this.secretBox = secretBox;
         this.passwordEncoder = passwordEncoder;
+        this.redis = redis;
     }
 
     @Transactional(readOnly = true)
@@ -100,7 +112,12 @@ public class TwoFactorService {
 
     private VerifyResult verify(TwoFactor tf, String code) {
         String trimmed = code.trim();
-        if (Totp.verify(secretBox.open(tf.getSecretSealed()), trimmed, Instant.now())) {
+        OptionalLong step = Totp.matchingStep(secretBox.open(tf.getSecretSealed()), trimmed, Instant.now());
+        if (step.isPresent()) {
+            if (!claimStep(tf.getUserId(), step.getAsLong())) {
+                log.warn("2FA code replay refused userId={}", tf.getUserId());
+                return VerifyResult.FAIL;
+            }
             return new VerifyResult(true, false, tf.getBackupCodes().length);
         }
         String candidate = trimmed.toUpperCase();
@@ -114,6 +131,16 @@ public class TwoFactorService {
             }
         }
         return VerifyResult.FAIL;
+    }
+
+    /** First use of a (user, step) wins; a second presentation of the same step is a replay. */
+    private boolean claimStep(UUID userId, long step) {
+        try {
+            return Boolean.TRUE.equals(redis.opsForValue().setIfAbsent("totp_used:" + userId + ":" + step, "1", USED_STEP_TTL));
+        } catch (DataAccessException e) {
+            log.warn("2FA replay guard unavailable (failing open) userId={} cause={}", userId, e.getMostSpecificCause().getMessage());
+            return true;
+        }
     }
 
     private static String backupCode() {

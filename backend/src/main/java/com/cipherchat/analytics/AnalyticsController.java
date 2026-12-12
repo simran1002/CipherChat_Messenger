@@ -1,7 +1,7 @@
 package com.cipherchat.analytics;
 
-import java.time.Instant;
-import java.time.temporal.ChronoUnit;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 
@@ -32,8 +32,9 @@ public class AnalyticsController {
 
     @GetMapping("/overview")
     public Overview overview() {
-        Instant dayAgo = Instant.now().minus(1, ChronoUnit.DAYS);
-        Instant weekAgo = Instant.now().minus(7, ChronoUnit.DAYS);
+        // OffsetDateTime, not Instant: the Postgres driver refuses to infer a SQL type for a bare Instant parameter.
+        OffsetDateTime dayAgo = OffsetDateTime.now(ZoneOffset.UTC).minusDays(1);
+        OffsetDateTime weekAgo = OffsetDateTime.now(ZoneOffset.UTC).minusDays(7);
         return new Overview(
                 count("select count(*) from users"),
                 count("select count(*) from users where is_online"),
@@ -46,8 +47,8 @@ public class AnalyticsController {
                 jdbc.sql("""
                         select d::date as day, coalesce(r.n, 0) + coalesce(m.n, 0) as messages
                         from generate_series(date_trunc('day', :from::timestamptz), date_trunc('day', now()), interval '1 day') d
-                        left join (select date_trunc('day', created_at) day, count(*) n from messages where created_at > :from group by 1) r on r.day = d
-                        left join (select date_trunc('day', created_at) day, count(*) n from dm_messages where created_at > :from group by 1) m on m.day = d
+                        left join (select date_trunc('day', created_at) as bucket, count(*) as n from messages where created_at > :from group by 1) r on r.bucket = d
+                        left join (select date_trunc('day', created_at) as bucket, count(*) as n from dm_messages where created_at > :from group by 1) m on m.bucket = d
                         order by d""").param("from", weekAgo).query().listOfRows());
     }
 

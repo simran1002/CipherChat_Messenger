@@ -1,5 +1,6 @@
 package com.cipherchat.ai;
 
+import java.net.http.HttpClient;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -71,8 +72,10 @@ public class LlmClient {
 
     public LlmClient(Properties props) {
         this.props = props;
-        var factory = new JdkClientHttpRequestFactory();
-        factory.setReadTimeout(Duration.ofSeconds(25));
+        // Connect timeout lives on the JDK client, read timeout on the request factory; without the former a
+        // black-holed endpoint would hold a request thread for the OS default (minutes).
+        var factory = new JdkClientHttpRequestFactory(HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build());
+        factory.setReadTimeout(Duration.ofSeconds(30));
         var builder = RestClient.builder()
                 .baseUrl(props.configured() ? props.baseUrl().replaceAll("/+$", "") : "http://ai-not-configured.invalid")
                 .requestFactory(factory)

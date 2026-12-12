@@ -1,8 +1,10 @@
 package com.cipherchat.gateway;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 import java.lang.reflect.Type;
+import java.time.Duration;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
@@ -231,6 +233,59 @@ class StompGatewayIT extends AbstractIntegrationTest {
         var future = client.connectAsync("ws://localhost:" + port + "/ws", new WebSocketHttpHeaders(), headers,
                 new StompSessionHandlerAdapter() { });
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> future.get(10, TimeUnit.SECONDS))
+                .isInstanceOfAny(ExecutionException.class, TimeoutException.class);
+    }
+
+    /** Typing frames used to be relayed for any room id; a non-member could make "Eve is typing…" appear in a private room. */
+    @Test
+    void aNonMembersTypingFrameIsNotRelayed() throws Exception {
+        Session owner = register("Typing Owner");
+        Session member = register("Typing Member");
+        Session outsider = register("Typing Outsider");
+        ResponseEntity<Map> created = http().post().uri("/api/v1/chatrooms")
+                .header(HttpHeaders.AUTHORIZATION, owner.bearer())
+                .body(Map.of("name", "ws-typing-" + UUID.randomUUID().toString().substring(0, 8), "isPrivate", true))
+                .retrieve().toEntity(Map.class);
+        String room = (String) created.getBody().get("id");
+        http().post().uri("/api/v1/chatrooms/{id}/invite", room)
+                .header(HttpHeaders.AUTHORIZATION, owner.bearer())
+                .body(Map.of("userId", member.id().toString())).retrieve().toBodilessEntity();
+
+        StompSession listening = connect(member);
+        StompSession eve = connect(outsider);
+        BlockingQueue<Map<String, Object>> roomFrames = new LinkedBlockingQueue<>();
+        listening.subscribe("/topic/rooms/" + room, collectInto(roomFrames));
+        Thread.sleep(300);
+
+        eve.send("/app/rooms/typing", Map.of("chatroomId", room));
+        assertThat(roomFrames.poll(2, TimeUnit.SECONDS)).as("outsider's typing frame relayed").isNull();
+        assertThat(eve.isConnected()).as("dropped silently, not with an error that closes the session").isTrue();
+
+        // Positive control: the same frame from a member is relayed.
+        listening.send("/app/rooms/typing", Map.of("chatroomId", room));
+        Map<String, Object> frame = roomFrames.poll(5, TimeUnit.SECONDS);
+        assertThat(frame).isNotNull().containsEntry("event", "userTyping");
+
+        eve.disconnect();
+        listening.disconnect();
+    }
+
+    /** Access tokens are stateless, so logging out must also close the socket that token opened — on whichever replica holds it. */
+    @Test
+    void loggingOutClosesTheLiveSocketOpenedWithThatToken() throws Exception {
+        Session alice = register("Ws Leaver");
+        StompSession socket = connect(alice);
+        assertThat(socket.isConnected()).isTrue();
+
+        ResponseEntity<Map> out = http().post().uri("/api/v1/auth/logout")
+                .header(HttpHeaders.AUTHORIZATION, alice.bearer()).header(HttpHeaders.COOKIE, alice.refreshCookie())
+                .retrieve().toEntity(Map.class);
+        assertThat(out.getStatusCode().value()).isEqualTo(200);
+
+        await().atMost(Duration.ofSeconds(5)).pollInterval(Duration.ofMillis(100)).untilAsserted(() -> assertThat(socket.isConnected()).isFalse());
+
+        // And the revoked token cannot open a new one.
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> connect(alice))
                 .isInstanceOfAny(ExecutionException.class, TimeoutException.class);
     }
 }

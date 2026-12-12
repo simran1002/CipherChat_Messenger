@@ -2,14 +2,24 @@ package com.cipherchat.chatroom;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.jdbc.core.simple.JdbcClient;
 
 import com.cipherchat.AbstractIntegrationTest;
 
@@ -18,6 +28,9 @@ import tools.jackson.dataformat.cbor.CBORMapper;
 
 /** Sequence-based delta sync against the real stack: forward paging, denied rooms, and JSON/CBOR parity. */
 class DeltaSyncIT extends AbstractIntegrationTest {
+
+    @Autowired
+    JdbcClient jdbc;
 
     @SuppressWarnings("unchecked")
     private String createRoom(Session owner, boolean isPrivate) {
@@ -95,5 +108,73 @@ class DeltaSyncIT extends AbstractIntegrationTest {
         assertThat(cbor.getBody().length).isLessThan(json.length);
         System.out.printf("delta sync, 15 messages: json=%d bytes, cbor=%d bytes (%.0f%%)%n",
                 json.length, cbor.getBody().length, 100.0 * cbor.getBody().length / json.length);
+    }
+
+    /**
+     * A reader must never see a gap below the highest visible sequence. Sequence numbers used to be allocated
+     * before the inserting transaction began, so under concurrency seq 8 could become visible while seq 7 was
+     * still uncommitted — and a client that synced at that instant moved its cursor past a message it would then
+     * never ask for. The sequence is now allocated under a per-room lock held until commit, so at every instant
+     * the visible rows of a room are exactly 1..max. Many senders hammer one room while a poller checks that
+     * invariant continuously; a delta sync taken mid-stream is then complete by construction.
+     */
+    @Test
+    void underConcurrentSendsNoGapIsEverVisibleBelowTheHighestSequence() throws Exception {
+        int senders = 6;
+        int perSender = 12;
+        List<Session> users = new ArrayList<>();
+        for (int i = 0; i < senders; i++) users.add(register("Racer " + i));
+        String room = createRoom(users.getFirst(), false);
+        for (Session u : users.subList(1, senders)) {
+            http().post().uri("/api/v1/chatrooms/{id}/join", room).header(HttpHeaders.AUTHORIZATION, u.bearer()).retrieve().toBodilessEntity();
+        }
+        UUID roomId = UUID.fromString(room);
+
+        AtomicBoolean running = new AtomicBoolean(true);
+        List<String> gaps = Collections.synchronizedList(new ArrayList<>());
+        AtomicInteger observations = new AtomicInteger();
+        Thread poller = new Thread(() -> {
+            while (running.get()) {
+                Map<String, Object> row = jdbc.sql("select count(*) as n, coalesce(max(sequence_number), 0) as hi from messages where chatroom_id = :r")
+                        .param("r", roomId).query().singleRow();
+                long n = ((Number) row.get("n")).longValue();
+                long hi = ((Number) row.get("hi")).longValue();
+                observations.incrementAndGet();
+                if (n != hi) gaps.add("visible rows=" + n + " but highest sequence=" + hi);
+            }
+        });
+        poller.start();
+
+        ExecutorService pool = Executors.newFixedThreadPool(senders);
+        try {
+            List<Future<Integer>> sent = new ArrayList<>();
+            for (Session u : users) {
+                sent.add(pool.submit(() -> {
+                    int ok = 0;
+                    for (int i = 0; i < perSender; i++) {
+                        int status = http().post().uri("/api/v1/chatrooms/{id}/messages", room)
+                                .header(HttpHeaders.AUTHORIZATION, u.bearer())
+                                .body(Map.of("message", "concurrent " + i, "clientMessageId", UUID.randomUUID().toString()))
+                                .retrieve().toBodilessEntity().getStatusCode().value();
+                        if (status == 201) ok++;
+                    }
+                    return ok;
+                }));
+            }
+            int total = 0;
+            for (Future<Integer> f : sent) total += f.get(60, TimeUnit.SECONDS);
+            assertThat(total).isEqualTo(senders * perSender);
+        } finally {
+            running.set(false);
+            pool.shutdownNow();
+            poller.join(5_000);
+        }
+
+        assertThat(observations.get()).as("the poller actually raced the writers").isGreaterThan(20);
+        assertThat(gaps).as("moments at which a lower sequence was missing below a visible higher one").isEmpty();
+        List<Long> seqs = jdbc.sql("select sequence_number from messages where chatroom_id = :r order by sequence_number")
+                .param("r", roomId).query(Long.class).list();
+        assertThat(seqs).hasSize(senders * perSender);
+        assertThat(seqs.getLast()).isEqualTo((long) senders * perSender);
     }
 }

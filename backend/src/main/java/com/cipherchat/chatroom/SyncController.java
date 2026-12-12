@@ -29,6 +29,10 @@ import io.swagger.v3.oas.annotations.tags.Tag;
  * projection (no reactions/receipts; those arrive live), and the response is content-negotiated:
  * {@code Accept: application/cbor} returns the same structure in CBOR, which is what clients on
  * poor links ask for. JSON stays available for every other client and for the verification scripts.
+ *
+ * <p>"After the cursor" is complete, not merely likely: a room's messages commit in sequence order
+ * (the sequence is allocated under a per-room lock inside the inserting transaction), so no lower
+ * sequence can appear once a higher one is visible.
  */
 @RestController
 @RequestMapping("/api/v1/sync")

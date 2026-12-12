@@ -1,5 +1,7 @@
 package com.cipherchat.auth;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -9,6 +11,7 @@ import jakarta.servlet.http.HttpServletResponse;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Propagation;
@@ -19,6 +22,7 @@ import com.cipherchat.auth.AuthDtos.LoginResponse;
 import com.cipherchat.shared.api.ApiException;
 import com.cipherchat.shared.events.AuditEvents.Audited;
 import com.cipherchat.shared.events.AuditPublisher;
+import com.cipherchat.shared.events.SecurityEvents.AccessRevoked;
 import com.cipherchat.shared.security.AuthenticatedUser;
 import com.cipherchat.user.UserService;
 import com.cipherchat.user.UserView;
@@ -28,6 +32,12 @@ import com.cipherchat.user.UserView;
  * a 15-minute access token in the body and a fresh refresh token in the
  * cookie. The password alone never yields a session for a 2FA account —
  * only a scoped pending token that {@link JwtService} refuses everywhere else.
+ *
+ * <p>Signing out is two-sided: the refresh token dies in the database and the
+ * access token(s) die in {@link TokenRevocations}, otherwise a stateless token
+ * would keep working for up to 15 minutes after a logout, password change or
+ * theft response. An {@link AccessRevoked} event asks the gateway to close any
+ * live sockets that were opened with the revoked token(s).
  *
  * <p>Security-relevant outcomes are published as audit events. Successes
  * join the transaction (no trace unless the action committed); failures are
@@ -48,10 +58,14 @@ public class AuthService {
     private final AuditPublisher audit;
     private final TransactionTemplate tx;
     private final AuthThrottle throttle;
+    private final TokenRevocations revocations;
+    private final ApplicationEventPublisher events;
+    private final Duration accessTokenTtl;
 
     public AuthService(UserService users, JwtService jwt, RefreshTokenService refreshTokens,
                        RefreshCookie cookie, TwoFactorService twoFactor, AuditPublisher audit,
-                       PlatformTransactionManager txManager, AuthThrottle throttle) {
+                       PlatformTransactionManager txManager, AuthThrottle throttle,
+                       TokenRevocations revocations, ApplicationEventPublisher events, SecurityProperties props) {
         this.throttle = throttle;
         this.users = users;
         this.jwt = jwt;
@@ -60,6 +74,9 @@ public class AuthService {
         this.twoFactor = twoFactor;
         this.audit = audit;
         this.tx = new TransactionTemplate(txManager);
+        this.revocations = revocations;
+        this.events = events;
+        this.accessTokenTtl = props.accessTokenTtl();
     }
 
     /**
@@ -127,6 +144,8 @@ public class AuthService {
             // A sibling tab that lost the race keeps its cookie: the winner's Set-Cookie already replaced it.
             if (rotation.outcome() != RefreshTokenService.Outcome.CONCURRENT) cookie.clear(res);
             boolean reuse = rotation.outcome() == RefreshTokenService.Outcome.REUSED;
+            // The family is gone; the access tokens minted from it must not outlive it either.
+            if (reuse && userId != null) revokeAllAccess(userId);
             audit.publishDetached(Audited.of(userId, reuse ? "user.refresh_reuse_detected" : "user.refresh_rejected", "user",
                     userId == null ? null : userId.toString(),
                     Map.of("outcome", rotation.outcome().name(), "sessionsRevoked", rotation.revokedSessions()), req.getRemoteAddr()));
@@ -137,18 +156,30 @@ public class AuthService {
         return jwt.issueAccessToken(principal(user));
     }
 
-    public void logout(UUID userId, HttpServletRequest req, HttpServletResponse res) {
+    /** {@code caller} is null when the request carried no (valid) access token; the cookie is still revoked. */
+    public void logout(AuthenticatedUser caller, HttpServletRequest req, HttpServletResponse res) {
         cookie.read(req).ifPresent(refreshTokens::revoke);
         cookie.clear(res);
-        if (userId != null) {
-            audit.publish(Audited.of(userId, "user.logout", "user", userId.toString(), Map.of(), req.getRemoteAddr()));
+        if (caller != null) {
+            if (caller.jti() != null) {
+                Duration remaining = caller.issuedAt() == null ? accessTokenTtl
+                        : Duration.between(Instant.now(), caller.issuedAt().plus(accessTokenTtl));
+                revocations.revokeToken(caller.jti(), remaining);
+                events.publishEvent(new AccessRevoked(caller.id(), caller.jti()));
+            }
+            audit.publish(Audited.of(caller.id(), "user.logout", "user", caller.id().toString(), Map.of(), req.getRemoteAddr()));
         }
     }
 
-    /** Changing the password signs out every OTHER device — the classic post-compromise step. */
+    /**
+     * Changing the password signs out every OTHER device — the classic post-compromise step. Access tokens
+     * cannot be revoked per device (another device's jti is unknown here), so every token issued so far is
+     * revoked; the caller's own current token goes with them and its client silently refreshes.
+     */
     public void changePassword(UUID userId, String current, String next, HttpServletRequest req) {
         users.changePassword(userId, current, next);
         int revoked = refreshTokens.revokeOthers(userId, cookie.read(req).orElse(null));
+        revokeAllAccess(userId);
         log.info("Password changed userId={} otherSessionsRevoked={}", userId, revoked);
         audit.publish(Audited.of(userId, "user.password_changed", "user", userId.toString(),
                 Map.of("otherSessionsRevoked", revoked), req.getRemoteAddr()));
@@ -158,9 +189,11 @@ public class AuthService {
         return refreshTokens.sessions(userId, cookie.read(req).orElse(null));
     }
 
+    /** Same user-wide access revocation as {@link #changePassword}: the revoked device's jti is not known. */
     public boolean revokeSession(UUID userId, UUID sessionId, HttpServletRequest req) {
         boolean revoked = refreshTokens.revokeSession(userId, sessionId);
         if (revoked) {
+            revokeAllAccess(userId);
             audit.publish(Audited.of(userId, "user.session_revoked", "session", sessionId.toString(), Map.of(), req.getRemoteAddr()));
         }
         return revoked;
@@ -168,8 +201,14 @@ public class AuthService {
 
     public int revokeOtherSessions(UUID userId, HttpServletRequest req) {
         int n = refreshTokens.revokeOthers(userId, cookie.read(req).orElse(null));
+        revokeAllAccess(userId);
         audit.publish(Audited.of(userId, "user.sessions_revoked", "user", userId.toString(), Map.of("count", n), req.getRemoteAddr()));
         return n;
+    }
+
+    private void revokeAllAccess(UUID userId) {
+        revocations.revokeAllBefore(userId, Instant.now());
+        events.publishEvent(new AccessRevoked(userId, null));
     }
 
     public List<String> enableTwoFactor(UUID userId, String code, HttpServletRequest req) {

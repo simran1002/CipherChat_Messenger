@@ -12,6 +12,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import com.cipherchat.shared.security.CurrentUser;
@@ -58,9 +59,11 @@ public class UserController {
     }
 
     @GetMapping
-    @Operation(summary = "Directory of every other user (for starting a DM)")
-    public List<UserView> directory() {
-        return users.directoryExcluding(CurrentUser.id());
+    @Operation(summary = "Directory of other users for starting a DM: ?q=<name or email prefix>&limit=50&offset=0; id, name, email, dp only")
+    public List<UserView.DirectoryEntry> directory(@RequestParam(required = false) String q,
+                                                   @RequestParam(defaultValue = "50") int limit,
+                                                   @RequestParam(defaultValue = "0") int offset) {
+        return users.directory(CurrentUser.id(), q, limit, offset);
     }
 
     @GetMapping("/{id}")

@@ -21,8 +21,17 @@ public interface UserRepository extends JpaRepository<User, UUID> {
 
     List<User> findAllByIdIn(Collection<UUID> ids);
 
-    /** Directory listing for "start a DM" — everyone but the caller, by name. */
-    List<User> findAllByIdNotOrderByNameAsc(UUID excludeId);
+    /**
+     * Directory page for "start a DM": everyone but the caller whose name or email starts with the (already
+     * lower-cased, LIKE-escaped) prefix; an empty pattern matches everyone. Ordered by name for a stable offset.
+     */
+    @Query(value = """
+            select * from users u
+            where u.id <> :me and (:prefix = '' or lower(u.name) like :prefix or lower(u.email) like :prefix)
+            order by lower(u.name), u.id
+            limit :limit offset :offset""", nativeQuery = true)
+    List<User> directory(@Param("me") UUID excludeId, @Param("prefix") String prefixPattern,
+                         @Param("limit") int limit, @Param("offset") int offset);
 
     /** Presence bookkeeping is best-effort and must never bump the optimistic-lock version. */
     @Modifying

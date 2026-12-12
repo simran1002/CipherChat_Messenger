@@ -31,6 +31,19 @@ class JwtServiceTest {
     }
 
     @Test
+    void everyAccessTokenCarriesItsOwnRandomId_andItsIssueTime() {
+        JwtService jwt = service(Duration.ofMinutes(15), Duration.ofMinutes(5));
+        AuthenticatedUser user = new AuthenticatedUser(UUID.randomUUID(), "a@b.c", "USER");
+        AuthenticatedUser first = jwt.parseAccessToken(jwt.issueAccessToken(user)).orElseThrow();
+        AuthenticatedUser second = jwt.parseAccessToken(jwt.issueAccessToken(user)).orElseThrow();
+
+        assertThat(first.jti()).isNotBlank();
+        assertThat(UUID.fromString(first.jti())).isNotNull();       // a UUID, not a counter
+        assertThat(second.jti()).isNotEqualTo(first.jti());          // distinct per token, same user or not
+        assertThat(first.issuedAt()).isNotNull().isBeforeOrEqualTo(java.time.Instant.now());
+    }
+
+    @Test
     void twoFactorPendingTokenIsNotAnAccessToken_andViceVersa() {
         JwtService jwt = service(Duration.ofMinutes(15), Duration.ofMinutes(5));
         UUID id = UUID.randomUUID();

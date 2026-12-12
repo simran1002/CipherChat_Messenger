@@ -42,6 +42,9 @@ public class RedisFanout implements MessageListener {
     private static final String DM = "ws:dm:";
     private static final String USER = "ws:user:";
     private static final String ALL = "ws:all";
+    /** Replica-to-replica control frames (session termination) — never forwarded to clients. */
+    static final String CONTROL = "ws:control";
+    static final String CLOSE_SESSIONS = "closeSessions";
 
     public record Frame(String event, Object payload) {
     }
@@ -49,11 +52,18 @@ public class RedisFanout implements MessageListener {
     private final StringRedisTemplate redis;
     private final SimpMessagingTemplate simp;
     private final ObjectMapper json;
+    private final WebSocketSessionRegistry sessions;
 
-    public RedisFanout(StringRedisTemplate redis, SimpMessagingTemplate simp, ObjectMapper json) {
+    public RedisFanout(StringRedisTemplate redis, SimpMessagingTemplate simp, ObjectMapper json, WebSocketSessionRegistry sessions) {
         this.redis = redis;
         this.simp = simp;
         this.json = json;
+        this.sessions = sessions;
+    }
+
+    /** Ask every replica to close {@code userId}'s sockets (only those opened with {@code jti} when given). */
+    public void closeSessions(UUID userId, String jti) {
+        publish(CONTROL, CLOSE_SESSIONS, Map.of("userId", userId.toString(), "jti", jti == null ? "" : jti));
     }
 
     public void toRoom(UUID roomId, String event, Object payload) {
@@ -88,7 +98,9 @@ public class RedisFanout implements MessageListener {
         try {
             // Typed as Object on purpose: a Map payload would otherwise select the (payload, headers) overload.
             Object frame = json.readValue(message.getBody(), Map.class);
-            if (channel.startsWith(ROOM)) {
+            if (CONTROL.equals(channel)) {
+                control((Map<?, ?>) frame);
+            } else if (channel.startsWith(ROOM)) {
                 simp.convertAndSend("/topic/rooms/" + channel.substring(ROOM.length()), frame);
             } else if (channel.startsWith(DM)) {
                 simp.convertAndSend("/topic/dm/" + channel.substring(DM.length()), frame);
@@ -100,6 +112,14 @@ public class RedisFanout implements MessageListener {
         } catch (RuntimeException e) {
             log.warn("Dropped malformed fan-out frame channel={} cause={}", channel, e.getMessage());
         }
+    }
+
+    private void control(Map<?, ?> frame) {
+        if (!CLOSE_SESSIONS.equals(frame.get("event"))) return;
+        Map<?, ?> payload = (Map<?, ?>) frame.get("payload");
+        String jti = (String) payload.get("jti");
+        int closed = sessions.close(UUID.fromString((String) payload.get("userId")), jti == null || jti.isEmpty() ? null : jti);
+        if (closed > 0) log.info("Closed {} local socket(s) after revocation userId={}", closed, payload.get("userId"));
     }
 
     @Configuration

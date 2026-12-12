@@ -1,5 +1,6 @@
 package com.cipherchat.notification;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 
@@ -22,4 +23,9 @@ interface NotificationRepository extends JpaRepository<Notification, Long> {
     @Modifying
     @Query("update Notification n set n.read = true where n.userId = :userId and n.read = false")
     int markAllRead(@Param("userId") UUID userId);
+
+    /** Retention: read rows older than the cutoff. Unread ones stay until the user sees them. */
+    @Modifying
+    @Query("delete from Notification n where n.read = true and n.createdAt < :before")
+    int deleteReadBefore(@Param("before") Instant before);
 }
