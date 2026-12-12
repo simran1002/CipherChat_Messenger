@@ -6,16 +6,18 @@ metadata:
   name: cipherchat
   namespace: cipherchat
   annotations:
-    kubernetes.io/ingress.class: alb
     alb.ingress.kubernetes.io/scheme: internet-facing
     alb.ingress.kubernetes.io/target-type: ip
     alb.ingress.kubernetes.io/listen-ports: '[{"HTTP":80},{"HTTPS":443}]'
     alb.ingress.kubernetes.io/ssl-redirect: "443"
+    # PLACEHOLDER — not a real ARN. deploy.yml patches it from the environment variable
+    # ACM_CERTIFICATE_ARN (kustomize edit add patch); for a manual deploy edit it or patch it the same way.
     alb.ingress.kubernetes.io/certificate-arn: arn:aws:acm:us-east-1:ACCOUNT_ID:certificate/CERT_ID
     alb.ingress.kubernetes.io/load-balancer-attributes: idle_timeout.timeout_seconds=3600
     alb.ingress.kubernetes.io/healthcheck-path: /actuator/health/readiness
     alb.ingress.kubernetes.io/healthcheck-interval-seconds: "10"
 spec:
+  ingressClassName: alb              # the `kubernetes.io/ingress.class` annotation is deprecated
   rules:
     - host: api.chat.example.com
       http:

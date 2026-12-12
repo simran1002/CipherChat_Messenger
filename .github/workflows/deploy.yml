@@ -8,8 +8,12 @@ name: Deploy
 #                   the hook redeploys the service from the given git ref. Health is polled on
 #                   variable BACKEND_URL when set.
 #   • Kubernetes  — variable EKS_CLUSTER_NAME + secret AWS_DEPLOY_ROLE_ARN (OIDC, no static keys);
-#                   kustomize pins both images to the tag and waits for the rollouts.
+#                   kustomize pins both images to the tag, patches the account-specific ARNs from the
+#                   optional variables BACKEND_IRSA_ROLE_ARN / ACM_CERTIFICATE_ARN, and waits for the rollouts.
 # Environments carry their own reviewers (Settings → Environments); production should require one.
+#
+# Workflow inputs reach shell steps through `env:` only — never interpolated into `run:` — so a
+# crafted value cannot become shell syntax.
 
 on:
   workflow_call:
@@ -43,14 +47,21 @@ on:
         type: string
         default: main
 
+# One deploy per environment at a time. A newer run queues behind the running one instead of
+# cancelling it, so a half-applied rollout is never abandoned.
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
-  id-token: write
 
 jobs:
   render:
     name: Render
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     environment:
       name: ${{ inputs.environment }}
       url: ${{ vars.BACKEND_URL }}
@@ -58,6 +69,8 @@ jobs:
       HOOK_BACKEND: ${{ secrets.RENDER_DEPLOY_HOOK_BACKEND }}
       HOOK_FRONTEND: ${{ secrets.RENDER_DEPLOY_HOOK_FRONTEND }}
       BACKEND_URL: ${{ vars.BACKEND_URL }}
+      GIT_REF: ${{ inputs.git_ref }}
+      TARGET_ENV: ${{ inputs.environment }}
     steps:
       - name: Validate hook secrets (shape only; values are never printed)
         if: env.HOOK_BACKEND != ''
@@ -75,11 +88,11 @@ jobs:
       - name: Trigger the backend deploy hook
         if: env.HOOK_BACKEND != ''
         run: |
-          curl -fsS -X POST "${HOOK_BACKEND}&ref=${{ inputs.git_ref }}" -o /dev/null -w "render backend: HTTP %{http_code}\n"
+          curl -fsS -X POST "${HOOK_BACKEND}&ref=${GIT_REF}" -o /dev/null -w "render backend: HTTP %{http_code}\n"
       - name: Trigger the frontend deploy hook
         if: env.HOOK_FRONTEND != ''
         run: |
-          curl -fsS -X POST "${HOOK_FRONTEND}&ref=${{ inputs.git_ref }}" -o /dev/null -w "render frontend: HTTP %{http_code}\n"
+          curl -fsS -X POST "${HOOK_FRONTEND}&ref=${GIT_REF}" -o /dev/null -w "render frontend: HTTP %{http_code}\n"
       - name: Wait for readiness
         if: env.HOOK_BACKEND != '' && env.BACKEND_URL != ''
         run: |
@@ -94,29 +107,54 @@ jobs:
           echo "backend did not become ready"; exit 1
       - name: Nothing configured
         if: env.HOOK_BACKEND == ''
-        run: echo "RENDER_DEPLOY_HOOK_BACKEND is not set on environment '${{ inputs.environment }}'; skipping Render."
+        run: echo "RENDER_DEPLOY_HOOK_BACKEND is not set on environment '${TARGET_ENV}'; skipping Render."
 
   kubernetes:
     name: Kubernetes
     runs-on: ubuntu-latest
     if: vars.EKS_CLUSTER_NAME != ''
+    permissions:
+      contents: read
+      id-token: write             # OIDC federation to AWS
     environment:
       name: ${{ inputs.environment }}
+    env:
+      IMAGE_TAG: ${{ inputs.image_tag }}
+      IMAGE_OWNER: ${{ github.repository_owner }}
+      CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME }}
+      IRSA_ROLE_ARN: ${{ vars.BACKEND_IRSA_ROLE_ARN }}
+      ACM_CERTIFICATE_ARN: ${{ vars.ACM_CERTIFICATE_ARN }}
     steps:
       - uses: actions/checkout@v5
       - name: Configure AWS credentials (OIDC — no long-lived keys)
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
           role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
       - name: Point kubectl at EKS
-        run: aws eks update-kubeconfig --name "${{ vars.EKS_CLUSTER_NAME }}"
-      - name: Roll out ${{ inputs.image_tag }}
+        run: aws eks update-kubeconfig --name "$CLUSTER_NAME"
+      - name: Pin the images to the tag and fill the account-specific ARNs
         working-directory: infrastructure/kubernetes
         run: |
           kustomize edit set image \
-            ghcr.io/${{ github.repository_owner }}/cipherchat-backend=ghcr.io/${{ github.repository_owner }}/cipherchat-backend:${{ inputs.image_tag }} \
-            ghcr.io/${{ github.repository_owner }}/cipherchat-frontend=ghcr.io/${{ github.repository_owner }}/cipherchat-frontend:${{ inputs.image_tag }}
+            "ghcr.io/${IMAGE_OWNER}/cipherchat-backend=ghcr.io/${IMAGE_OWNER}/cipherchat-backend:${IMAGE_TAG}" \
+            "ghcr.io/${IMAGE_OWNER}/cipherchat-frontend=ghcr.io/${IMAGE_OWNER}/cipherchat-frontend:${IMAGE_TAG}"
+          if [ -n "$IRSA_ROLE_ARN" ]; then
+            printf 'apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: cipherchat-backend\n  namespace: cipherchat\n  annotations:\n    eks.amazonaws.com/role-arn: %s\n' "$IRSA_ROLE_ARN" > irsa-patch.yaml
+            kustomize edit add patch --path irsa-patch.yaml
+          else
+            echo "::warning title=BACKEND_IRSA_ROLE_ARN is not set::the ServiceAccount keeps its ACCOUNT_ID placeholder and the pods have no S3 access. Set the environment variable from 'terraform output backend_irsa_role_arn'."
+          fi
+          if [ -n "$ACM_CERTIFICATE_ARN" ]; then
+            printf 'apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: cipherchat\n  namespace: cipherchat\n  annotations:\n    alb.ingress.kubernetes.io/certificate-arn: %s\n' "$ACM_CERTIFICATE_ARN" > cert-patch.yaml
+            kustomize edit add patch --path cert-patch.yaml
+          else
+            echo "::warning title=ACM_CERTIFICATE_ARN is not set::the Ingress keeps its placeholder certificate ARN; the ALB controller rejects it until the variable is set."
+          fi
+          kustomize build . > /dev/null    # fail here with a readable error rather than half-way through apply
+      - name: Roll out
+        working-directory: infrastructure/kubernetes
+        run: |
           kubectl apply -k .
           kubectl -n cipherchat rollout status deployment/cipherchat-backend --timeout=5m
           kubectl -n cipherchat rollout status deployment/cipherchat-frontend --timeout=3m

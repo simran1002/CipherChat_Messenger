@@ -10,7 +10,7 @@ services:
     dockerfilePath: ./backend/Dockerfile
     dockerContext: ./backend
     healthCheckPath: /actuator/health/readiness
-    autoDeploy: true       # Render deploys every push to main; set false and use deploy hooks for CI-gated deploys
+    autoDeploy: false      # deploys are triggered by the GitHub deploy hooks (.github/workflows/deploy.yml); the blueprint's first apply still deploys once
     envVars:
       - key: PORT
         value: "8080"
@@ -74,7 +74,7 @@ services:
     dockerfilePath: ./chat-front/Dockerfile
     dockerContext: ./chat-front
     healthCheckPath: /healthz
-    autoDeploy: true       # Render deploys every push to main; set false and use deploy hooks for CI-gated deploys
+    autoDeploy: false      # deploys are triggered by the GitHub deploy hooks (.github/workflows/deploy.yml); the blueprint's first apply still deploys once
     envVars:
       - key: VITE_API_URL                       # baked at image build: the backend's hostname, the client adds https://
         fromService:

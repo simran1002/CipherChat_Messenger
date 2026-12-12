@@ -4,14 +4,21 @@ namespace: cipherchat
 resources:
   - namespace.yaml
   - configmap.yaml
-  - secret.yaml            # placeholder values — replace or manage via External Secrets
+  # The Secret is deliberately NOT a resource: a template with placeholder values applied on every
+  # `kubectl apply -k` would overwrite the real one. Create `cipherchat-backend-secrets` once, out of
+  # band — examples/secret.example.yaml shows the keys; docs/DEPLOYMENT.md § Deploy has the commands
+  # (kubectl create secret … --from-literal, or External Secrets Operator).
   - backend-deployment.yaml
   - backend-service.yaml
   - backend-hpa.yaml
   - frontend.yaml
   - ingress.yaml
 images:
+  # `main` is the mutable tag CI pushes from the main branch, so a bare `kubectl apply -k` deploys the
+  # latest green main. deploy.yml pins both images to an immutable tag (sha-<commit> or the release
+  # version) with `kustomize edit set image` before applying; do the same for a manual deploy. Because
+  # the default tag is mutable, the Deployments set imagePullPolicy: Always.
   - name: ghcr.io/simran1002/cipherchat-backend
-    newTag: latest          # CI: kustomize edit set image ...:${GITHUB_SHA}
+    newTag: main
   - name: ghcr.io/simran1002/cipherchat-frontend
-    newTag: latest
+    newTag: main

@@ -31,8 +31,9 @@ spec:
       terminationGracePeriodSeconds: 45           # > server.shutdown timeout (30s) so in-flight requests drain
       securityContext:
         runAsNonRoot: true
-        runAsUser: 100
-        fsGroup: 101
+        runAsUser: 10001                          # = `adduser -u 10001` in backend/Dockerfile
+        runAsGroup: 10001
+        fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
       topologySpreadConstraints:
@@ -44,8 +45,8 @@ spec:
               app.kubernetes.io/name: cipherchat-backend
       containers:
         - name: backend
-          image: ghcr.io/simran1002/cipherchat-backend:latest   # CI tags with the git SHA; overridden by kustomize
-          imagePullPolicy: IfNotPresent
+          image: ghcr.io/simran1002/cipherchat-backend:main   # tag pinned by kustomization.yaml `images:` (deploy.yml sets sha-<commit> / semver)
+          imagePullPolicy: Always                # the default `main` tag is mutable; a pinned tag costs one registry check per start
           ports:
             - name: http
               containerPort: 8080
@@ -77,7 +78,7 @@ spec:
               port: http
             periodSeconds: 10
             failureThreshold: 3
-          readinessProbe:                          # DB + Redis + Kafka reachable → take traffic
+          readinessProbe:                          # DB + Redis reachable → take traffic (Kafka is in /actuator/health only; the outbox rides out a broker outage)
             httpGet:
               path: /actuator/health/readiness
               port: http
@@ -105,7 +106,10 @@ metadata:
   name: cipherchat-backend
   namespace: cipherchat
   annotations:
-    eks.amazonaws.com/role-arn: arn:aws:iam::ACCOUNT_ID:role/cipherchat-backend   # from terraform output
+    # PLACEHOLDER — not a real ARN. deploy.yml patches it from the environment variable BACKEND_IRSA_ROLE_ARN
+    # (`terraform output backend_irsa_role_arn`) with `kustomize edit add patch`; for a manual deploy edit it or
+    # patch it the same way. With the placeholder in place the pods have no S3 access.
+    eks.amazonaws.com/role-arn: arn:aws:iam::ACCOUNT_ID:role/cipherchat-backend
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

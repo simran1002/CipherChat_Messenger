@@ -10,7 +10,7 @@ data:
   PORT: "8080"
   DATABASE_URL: "jdbc:postgresql://cipherchat-db.internal:5432/cipherchat"   # RDS endpoint
   DB_POOL_SIZE: "10"                       # RDS max_connections / replica count, with headroom
-  REDIS_URL: "redis://cipherchat-redis.internal:6379"                        # ElastiCache primary
+  REDIS_URL: "rediss://cipherchat-redis.internal:6379"                       # ElastiCache primary; TLS — transit_encryption_enabled in Terraform
   KAFKA_BOOTSTRAP_SERVERS: "b-1.cipherchat.kafka.internal:9092,b-2.cipherchat.kafka.internal:9092"  # MSK
   KAFKA_PARTITIONS: "12"
   KAFKA_REPLICATION: "3"

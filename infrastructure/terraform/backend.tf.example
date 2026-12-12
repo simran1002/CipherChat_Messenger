@@ -1,0 +1,20 @@
+# Remote state for shared and production use. Copy this file to backend.tf, fill in your names,
+# then run `terraform init -migrate-state` (or plain `terraform init` on a fresh checkout).
+#
+# Prerequisites — created once, by hand or from a tiny bootstrap stack, never by this configuration:
+#   - an S3 bucket with versioning and default encryption on and public access blocked
+#   - a DynamoDB table whose partition key is `LockID` (string), for state locking
+# One bucket holds every environment; `key` keeps them apart (dev/, staging/, prod/).
+#
+# backend.tf holds no secrets (credentials come from the AWS default chain), so commit it once the
+# bucket exists or keep it local — either works. CI never needs it: the manifests job runs
+# `terraform init -backend=false` (.github/workflows/ci.yml).
+terraform {
+  backend "s3" {
+    bucket         = "cipherchat-tfstate"     # your bucket
+    key            = "prod/terraform.tfstate" # one key per environment
+    region         = "us-east-1"
+    dynamodb_table = "cipherchat-tflock"      # your lock table
+    encrypt        = true
+  }
+}

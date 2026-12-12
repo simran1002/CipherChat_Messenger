@@ -17,7 +17,9 @@ services:
     volumes:
       - postgres-data:/var/lib/postgresql/data
     ports:
-      - "5432:5432"
+      # Loopback only: host tools can reach it, the network cannot. POSTGRES_HOST_PORT moves it when a
+      # locally installed Postgres already owns 5432.
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U cipherchat -d cipherchat"]
       interval: 5s
@@ -29,7 +31,7 @@ services:
     restart: unless-stopped
     command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
     ports:
-      - "6379:6379"
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"          # loopback only
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -66,10 +68,20 @@ services:
       retries: 12
       start_period: 20s
 
+  # One-shot: hands the uploads volume to the unprivileged user the backend runs as (uid 10001). A new volume
+  # already has that owner; one created by an image that ran as a different uid would otherwise refuse writes.
+  uploads-init:
+    image: busybox:1.37
+    command: ["chown", "-R", "10001:10001", "/data/uploads"]
+    volumes:
+      - uploads:/data/uploads
+
   backend:
     build: ./backend
     restart: unless-stopped
     depends_on:
+      uploads-init:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:
@@ -123,11 +135,16 @@ services:
       backend:
         condition: service_healthy
     ports:
-      - "3000:80"
+      - "3000:8080"                    # nginx-unprivileged listens on 8080 inside the container
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
 
   # ── optional: object storage for uploads (docker compose --profile s3 up) ──
   minio:
-    image: minio/minio:latest
+    image: minio/minio:RELEASE.2025-10-15T17-29-55Z     # pinned; bump deliberately with mc below
     profiles: ["s3"]
     command: server /data --console-address ":9001"
     environment:
@@ -145,7 +162,7 @@ services:
       retries: 12
 
   minio-init:
-    image: minio/mc:latest
+    image: minio/mc:RELEASE.2025-08-13T08-35-41Z
     profiles: ["s3"]
     depends_on:
       minio:

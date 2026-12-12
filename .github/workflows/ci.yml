@@ -10,6 +10,9 @@ name: CI
 #             and raw HTTP/STOMP clients (e2e/), plus scripts/verify-stack.py with its Redis/Kafka chaos drills
 # The two-replica kill-a-pod and cross-replica fan-out checks are slower and live in scale.yml.
 # Releases (tags v*) are handled by release.yml; deploys by deploy.yml.
+#
+# Third-party actions are pinned to a commit SHA; the tag in the trailing comment is what Dependabot bumps.
+# GitHub-owned actions (actions/*, github/*) stay on major tags.
 
 on:
   push:
@@ -21,11 +24,10 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Least privilege: the default token only reads the repository. The jobs that upload SARIF, push
+# images or federate to AWS widen it for themselves below; every other job keeps this.
 permissions:
   contents: read
-  packages: write
-  security-events: write
-  id-token: write
 
 env:
   JAVA_VERSION: "21"
@@ -163,6 +165,9 @@ jobs:
   sca:
     name: Security · dependency scan
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write        # SARIF upload to the Security tab
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-java@v5
@@ -176,7 +181,7 @@ jobs:
         working-directory: backend
         run: ./mvnw -B -q -ntp dependency:go-offline
       - name: Trivy filesystem scan (Maven + npm lockfiles)
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         env:
           TRIVY_OFFLINE_SCAN: "true"
         with:
@@ -207,7 +212,7 @@ jobs:
         run: |
           docker run --rm -v "$PWD/infrastructure/kubernetes:/k" ghcr.io/yannh/kubeconform:v0.7.0 \
             -strict -summary -kubernetes-version 1.30.0 -ignore-missing-schemas /k
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
         with:
           terraform_version: "1.9.8"
       - name: Terraform fmt + validate (no cloud credentials needed)
@@ -226,6 +231,9 @@ jobs:
     name: Images · build, scan, push
     runs-on: ubuntu-latest
     needs: [backend, frontend]
+    permissions:
+      contents: read
+      packages: write               # GHCR push on main
     strategy:
       fail-fast: false
       matrix:
@@ -233,33 +241,42 @@ jobs:
           - name: backend
             context: ./backend
             image: ghcr.io/${{ github.repository_owner }}/cipherchat-backend
+            build-args: |
+              APK_REFRESH=${{ github.run_id }}
           - name: frontend
             context: ./chat-front
             image: ghcr.io/${{ github.repository_owner }}/cipherchat-frontend
+            # FRONTEND_API_URL (repository variable) is the backend origin Vite inlines into the bundle.
+            # Unset → localhost:8080, which only a local stack wants; the step below makes that visible.
+            build-args: |
+              VITE_API_URL=${{ vars.FRONTEND_API_URL || 'http://localhost:8080' }}
+              APK_REFRESH=${{ github.run_id }}
     steps:
       - uses: actions/checkout@v5
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       - name: Image tags
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ${{ matrix.image }}
           tags: |
             type=sha,format=long
             type=ref,event=branch
             type=ref,event=pr
+      - name: Frontend API origin check
+        if: matrix.name == 'frontend' && vars.FRONTEND_API_URL == ''
+        run: echo "::warning title=FRONTEND_API_URL is not set::the frontend image bakes VITE_API_URL=http://localhost:8080 — right for the E2E job, wrong for any deployed environment. Set the repository variable FRONTEND_API_URL to the backend origin."
       - name: Build (load locally for scanning)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: ${{ matrix.context }}
           load: true
           tags: ${{ matrix.image }}:${{ github.sha }}
-          build-args: |
-            APK_REFRESH=${{ github.run_id }}
+          build-args: ${{ matrix.build-args }}
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,scope=${{ matrix.name }},mode=max
       - name: Image vulnerability scan
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: ${{ env.TRIVY_VERSION }}
           image-ref: ${{ matrix.image }}:${{ github.sha }}
@@ -268,21 +285,20 @@ jobs:
           exit-code: "1"
       - name: Log in to GHCR
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Push
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: ${{ matrix.context }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            APK_REFRESH=${{ github.run_id }}
+          build-args: ${{ matrix.build-args }}
           cache-from: type=gha,scope=${{ matrix.name }}
 
   # ── 6. Staging: every green main goes out automatically ──────────────────────
@@ -290,6 +306,9 @@ jobs:
     name: Deploy · staging
     needs: [images, sca, manifests, e2e]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      id-token: write               # OIDC federation to AWS for the Kubernetes target in deploy.yml
     uses: ./.github/workflows/deploy.yml
     with:
       environment: staging

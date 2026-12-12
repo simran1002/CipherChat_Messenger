@@ -17,9 +17,16 @@ variable "vpc_cidr" {
   default = "10.40.0.0/16"
 }
 
-variable "azs" {
-  type    = list(string)
-  default = ["us-east-1a", "us-east-1b", "us-east-1c"]
+variable "az_count" {
+  type        = number
+  description = "How many availability zones to use (subnets, MSK brokers, spread). Names come from data.aws_availability_zones, so this works in any region"
+  default     = 3
+}
+
+variable "cluster_endpoint_public_access_cidrs" {
+  type        = list(string)
+  description = "CIDRs allowed to reach the public EKS API endpoint. The default keeps the previous behaviour (open to the internet, protected by IAM alone); narrow it to office/VPN/CI egress ranges for anything beyond a throwaway dev cluster"
+  default     = ["0.0.0.0/0"]
 }
 
 variable "eks_version" {

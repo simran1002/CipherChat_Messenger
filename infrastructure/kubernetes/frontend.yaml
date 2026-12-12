@@ -18,14 +18,18 @@ spec:
     spec:
       securityContext:
         runAsNonRoot: true
+        runAsUser: 101                 # `nginx` in nginxinc/nginx-unprivileged (chat-front/Dockerfile)
+        runAsGroup: 101
+        fsGroup: 101
         seccompProfile:
           type: RuntimeDefault
       containers:
         - name: frontend
-          image: ghcr.io/simran1002/cipherchat-frontend:latest
+          image: ghcr.io/simran1002/cipherchat-frontend:main   # tag pinned by kustomization.yaml `images:` (deploy.yml sets sha-<commit> / semver)
+          imagePullPolicy: Always      # the default `main` tag is mutable
           ports:
             - name: http
-              containerPort: 80
+              containerPort: 8080      # nginx-unprivileged listens on 8080 (nginx.conf `listen 8080`); 80 needs root
           # The API origin is baked into the bundle at image build time (VITE_API_URL);
           # the SPA talks to api.chat.example.com directly, nginx only serves static files.
           resources:
@@ -46,8 +50,19 @@ spec:
             periodSeconds: 15
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+          volumeMounts:
+            - name: tmp                # pid file and client-body/proxy temp paths of the unprivileged image
+              mountPath: /tmp
+            - name: nginx-cache
+              mountPath: /var/cache/nginx
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: nginx-cache
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
@@ -61,4 +76,4 @@ spec:
   ports:
     - name: http
       port: 80
-      targetPort: http
+      targetPort: http               # → containerPort 8080

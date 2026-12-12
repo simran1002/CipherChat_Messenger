@@ -19,13 +19,8 @@ terraform {
       version = "~> 3.6"
     }
   }
-  # backend "s3" {
-  #   bucket         = "cipherchat-tfstate"
-  #   key            = "prod/terraform.tfstate"
-  #   region         = "us-east-1"
-  #   dynamodb_table = "cipherchat-tflock"
-  #   encrypt        = true
-  # }
+  # Remote state (S3 + DynamoDB lock) lives in backend.tf, created per checkout from
+  # backend.tf.example — see that file. CI validates with `terraform init -backend=false`.
 }
 
 provider "aws" {
@@ -39,8 +34,19 @@ provider "aws" {
   }
 }
 
+# Zone names come from the API, so the same configuration works in any region;
+# var.az_count decides how many are used (subnets, brokers, spread).
+data "aws_availability_zones" "available" {
+  state = "available"
+  filter {
+    name   = "opt-in-status"
+    values = ["opt-in-not-required"] # no Local/Wavelength Zones: the managed services below cannot live there
+  }
+}
+
 locals {
   name = "cipherchat-${var.environment}"
+  azs  = slice(data.aws_availability_zones.available.names, 0, var.az_count)
 }
 
 # ── Network ──────────────────────────────────────────────────────────────────
@@ -50,11 +56,11 @@ module "vpc" {
 
   name = local.name
   cidr = var.vpc_cidr
-  azs  = var.azs
+  azs  = local.azs
 
-  private_subnets  = [for i, az in var.azs : cidrsubnet(var.vpc_cidr, 4, i)]
-  public_subnets   = [for i, az in var.azs : cidrsubnet(var.vpc_cidr, 4, i + 8)]
-  database_subnets = [for i, az in var.azs : cidrsubnet(var.vpc_cidr, 4, i + 12)]
+  private_subnets  = [for i, az in local.azs : cidrsubnet(var.vpc_cidr, 4, i)]
+  public_subnets   = [for i, az in local.azs : cidrsubnet(var.vpc_cidr, 4, i + 8)]
+  database_subnets = [for i, az in local.azs : cidrsubnet(var.vpc_cidr, 4, i + 12)]
 
   enable_nat_gateway     = true
   single_nat_gateway     = var.environment != "prod"
@@ -77,8 +83,11 @@ module "eks" {
   vpc_id     = module.vpc.vpc_id
   subnet_ids = module.vpc.private_subnets
 
-  cluster_endpoint_public_access = true
-  enable_irsa                    = true # pods assume IAM roles via OIDC — no static keys
+  # Public API endpoint; the allowed CIDRs default to 0.0.0.0/0 — narrow them per environment (variables.tf).
+  # enable_irsa: pods assume IAM roles via OIDC — no static keys.
+  cluster_endpoint_public_access       = true
+  cluster_endpoint_public_access_cidrs = var.cluster_endpoint_public_access_cidrs
+  enable_irsa                          = true
 
   cluster_addons = {
     coredns    = {}
@@ -212,7 +221,7 @@ resource "aws_security_group" "kafka" {
 resource "aws_msk_cluster" "kafka" {
   cluster_name           = local.name
   kafka_version          = "3.7.x"
-  number_of_broker_nodes = length(var.azs) # one broker per AZ → replication factor 3
+  number_of_broker_nodes = length(local.azs) # one broker per AZ → replication factor 3
 
   broker_node_group_info {
     instance_type   = var.kafka_instance_type
