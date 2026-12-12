@@ -150,10 +150,11 @@ sequenceDiagram
         S-->>G: SendResult(duplicate=true)
     else not seen
         S->>PG: findByChatroomIdAndClientMessageId (Redis may have forgotten)
-        S->>Q: next(roomId, () → max(sequence_number))
+        S->>P: persist(roomId, nextSequence, draft, senderName)
+        P->>PG: pg_advisory_xact_lock(ROOM, hash(roomId))  — held until commit
+        P->>Q: next(roomId, () → max(sequence_number))
         Note over Q: SET NX seq:room=<db max>  then INCR<br/>Redis down → 503 redis_unavailable
-        Q-->>S: seq
-        S->>P: persist(draft with seq, senderName)
+        Q-->>P: seq
         P->>PG: INSERT messages … UNIQUE(chatroom_id, sequence_number), UNIQUE(chatroom_id, client_message_id)
         P->>PG: INSERT event_publication (MessageSent)  ← same transaction
         P->>PG: advance room_read_state for the sender
@@ -171,7 +172,7 @@ sequenceDiagram
 
 Why the sequence cannot go wrong even though it is handed out before the commit: the row carries `UNIQUE (chatroom_id, sequence_number)`. If Redis were ever reseeded from a stale maximum, the second writer to a slot fails the insert rather than producing two messages with one sequence. The unique index is the guarantee; Redis only makes the common case one round trip.
 
-Known gap, stated in the audit: sequences are allocated before commit, so a slower transaction holding `seq 7` can commit after `seq 8`. A delta-sync client that already advanced its cursor to 8 would skip 7. Live broadcast order can also briefly invert. Not fixed in this pass; the honest mitigation is a trailing re-read window on sync.
+**Commit order equals sequence order within a room.** The sequence used to be allocated before the inserting transaction began, so a slower transaction holding `seq 7` could commit after `seq 8`; a delta-sync client that had already advanced its cursor to 8 would then skip 7 for good. A trailing re-read window on sync was tried and rejected: it re-sent old rows inside the page budget and still missed the row for a client reconnecting after the window. The fix is at the source: `MessagePersistence.persist` takes a transaction-scoped, per-room advisory lock, allocates the sequence under it and holds it until commit, so a reader can never observe a gap below the highest visible sequence and "everything after my cursor" is complete. Inserts are serialised per room only, for the few milliseconds a transaction lasts. `DeltaSyncIT.underConcurrentSendsNoGapIsEverVisibleBelowTheHighestSequence` polls that invariant while six senders write.
 
 ## 4. Sequence: cross-replica fan-out
 
@@ -358,7 +359,7 @@ sequenceDiagram
     I->>B: forward to @MessageMapping handler
 ```
 
-Authorisation is at SUBSCRIBE and SEND time only. A socket that outlives a logout, a password change or a room removal is not disconnected — an open item from the audit.
+Authorisation is at CONNECT, SUBSCRIBE and SEND time. A socket does not outlive its credentials: logout, a password change, "sign out other devices" and refresh-token reuse publish an `AccessRevoked` event; `SessionTerminator` relays it on the Redis channel `ws:control` and every replica's `WebSocketSessionRegistry` closes the matching sessions. The revoked access token is refused from then on (`TokenRevocations`: a per-token `jti` entry, or a per-user "issued before" cutoff, both expiring with the token's 15-minute lifetime). Leaving a private room does not yet drop an existing subscription to it.
 
 ## 9. State machines
 
@@ -503,6 +504,7 @@ classDiagram
 | `AuditPublisher.publishDetached` | detached tx | A failed login's rollback cannot erase its own audit evidence |
 | `ProcessedEventLedger.claim` | `MANDATORY` + `ON CONFLICT DO NOTHING` | Claim and side effect are one transaction; redelivery is a no-op |
 | `OutboxResubmitter.resubmit` | `pg_try_advisory_xact_lock` | One replica resubmits per tick; released at commit, a crashed pod cannot strand it |
+| `MessagePersistence.persist` | `pg_advisory_xact_lock(ROOM, hash(roomId))` taken before the sequence is allocated | A room's messages commit in sequence order: no reader ever sees a gap below the highest visible sequence |
 | `RedisSequenceCounter.next` | `SET NX` then `INCR` | Concurrent seeders cannot reset the counter; `UNIQUE (chatroom_id, sequence_number)` backstops it |
 | `RedisDeduplicator` | `SET NX EX 600` keyed `dedup:<room>:<clientId>` | Fast-path duplicate answer across replicas; scoped per room |
 | `RedisRateLimiter` | one Lua script (refill + consume) | Token bucket shared by all replicas with no read-modify-write race |

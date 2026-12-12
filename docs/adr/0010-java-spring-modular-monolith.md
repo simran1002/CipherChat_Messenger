@@ -1,6 +1,6 @@
 # ADR-0010 — Replace the Node backend with a Java 21 / Spring Boot modular monolith
 
-**Status**: accepted · **Supersedes**: parts of ADR-0001 (TypeScript backend), ADR-0002 (Redis behind interfaces — kept in spirit), ADR-0007 (delivery guarantees — kept, moved to Postgres backstops)
+**Status**: accepted · **Supersedes**: parts of ADR-0001 (TypeScript backend), ADR-0002 (Redis behind interfaces — kept in spirit), ADR-0007 (delivery guarantees — kept, moved to Postgres backstops); and the *implementations* named in ADR-0005 (`jsonwebtoken` → jjwt `JwtService`), ADR-0006 (prom-client → Micrometer `AppMetrics`), ADR-0008 (multer / `IFileStorage` → `UploadController` / `FileStorage`) and ADR-0009 (otplib / `utils/secretBox.ts` → `TwoFactorService` / `SecretBox`) — the decisions in those four records stand unchanged
 
 ## Problem
 

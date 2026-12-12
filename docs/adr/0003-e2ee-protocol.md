@@ -1,6 +1,6 @@
 # ADR-0003: E2EE protocol — Megolm-style chains, not Double Ratchet, not libsignal
 
-**Status:** Accepted (Phase 3)
+**Status:** Accepted (Phase 3). Partially superseded by ADR-0011 (v2 Double Ratchet sessions); v1 remains supported.
 
 ## Problem
 "Cipher" Messenger stored and relayed every DM in plaintext: one database

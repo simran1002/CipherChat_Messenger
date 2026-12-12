@@ -56,7 +56,7 @@ promise the database keeps."
 ### 5. Live: kill a pod (2 min) — centerpiece
 ```bash
 docker compose ps                                # find the replica holding the sockets (backend logs show CONNECT)
-docker compose kill cipherchat-backend-1         # while one browser is typing
+docker kill cipherchat-backend-1                 # while one browser is typing (container name: `compose kill` takes service names and would kill both)
 ```
 Clients reconnect to the survivor through the LB within seconds, the offline
 queue drains through `/app/rooms/sync`, dedup absorbs the retries — zero

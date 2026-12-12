@@ -1,6 +1,7 @@
 # ADR-0005: 15-minute access tokens + rotating refresh cookie
 
 **Status:** Accepted (Phase 0)
+Implementation superseded by ADR-0010 (Java/Spring); the decision stands, the named libraries do not. Java equivalents: jjwt in `JwtService` (HS256, key-pinned) in place of `jsonwebtoken`; refresh rotation and the session list in `RefreshTokenService`; the cookie is scoped to `/api/v1/auth`.
 
 ## Problem
 JWTs were signed with **no expiry** and parked in `localStorage`: any leaked

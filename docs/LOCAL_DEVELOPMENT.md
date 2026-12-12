@@ -33,7 +33,7 @@ Scale-out demo (nginx `least_conn` → 2 replicas):
 docker compose -f docker-compose.yml -f docker-compose.scale.yml up --build --scale backend=2
 ```
 
-Then open two browsers, chat, and `docker compose kill cipherchat-backend-1` — both clients reconnect to the survivor; anything typed while disconnected drains from the offline queue.
+Then open two browsers, chat, and `docker kill cipherchat-backend-1` (the container name — `docker compose kill` takes service names and would stop both replicas) — both clients reconnect to the survivor; anything typed while disconnected drains from the offline queue.
 
 ## Option B — backend from the IDE, dependencies in Docker
 
@@ -43,7 +43,7 @@ cd backend
 ./mvnw spring-boot:run                        # or run CipherchatApplication from the IDE
 ```
 
-The default `application.yaml` points at `localhost:5432/6379/9092`. Flyway applies the schema on first start; the Kafka topics are created by `KafkaAdmin` at boot.
+The default `application.yaml` points at `localhost:5432/6379/9092`. Flyway applies the schema on first start; the Kafka topics are created by `KafkaAdmin` at boot. If a Postgres or Redis installed on the machine already holds its port, Compose fails with "ports are not available": start the stack with `POSTGRES_HOST_PORT=5433` (or `REDIS_HOST_PORT=6380`) and point `DATABASE_URL` / `REDIS_URL` at that port when running the backend from source.
 
 Frontend against it:
 
@@ -73,7 +73,7 @@ cd chat-front
 npm run typecheck && npm run lint && npm test && npm run build
 ```
 
-One command for the whole runtime verification (builds from an empty cache, starts the stack, runs every check below, the k6 load test, the two-replica fan-out and kill-a-replica drill, and the image scan; writes `docs/VERIFICATION-RUN.md`):
+One command for the whole runtime verification (builds from an empty cache, starts the stack, runs every check below, the k6 load test, the two-replica fan-out and kill-a-replica drill, and the image scan; it writes a run report to `docs/VERIFICATION-RUN.md`, which is generated output and not committed — the committed record of what has been run and measured is [TESTING.md](TESTING.md) and [BENCHMARKS.md](BENCHMARKS.md)):
 
 ```bash
 bash scripts/verify-all.sh

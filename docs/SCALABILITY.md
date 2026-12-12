@@ -7,11 +7,11 @@ CipherChat is self-hosted team messaging for one organisation at a time. The des
 | Dimension | Target |
 |---|---|
 | Users per deployment | 50 – 5,000 |
-| Concurrent WebSocket sessions | up to 10,000 (design target; the 10,000/10,000 figure was measured on the previous Node implementation — see `WHY-DIFFERENT.md`, not re-measured on this backend) |
+| Concurrent WebSocket sessions | up to 10,000 (design target). Measured on this backend: 5,000 held on one pod with zero failures (`BENCHMARKS.md`); the 10,000/10,000 figure belongs to the previous Node implementation (`WHY-DIFFERENT.md`) |
 | Sessions per backend pod | ~2,000 comfortable, 5,000 ceiling |
 | Peak message rate, org-wide | ~200 msg/s sustained, 1,000 msg/s bursts |
 | Messages per year | ~10 M (tens of GB in Postgres with attachments external) |
-| p95 end-to-end broadcast (send → other client's screen) | < 250 ms at 100 msg/s on 2 pods (target, not measured on this backend) |
+| p95 end-to-end broadcast (send → other client's screen) | < 250 ms at 100 msg/s on 2 pods — the target every document quotes. Measured so far on this backend: p95 64 ms at 43 msg/s on one pod (`BENCHMARKS.md`); 100 msg/s on two pods has not been driven |
 
 Anything beyond this is a different product (multi-tenant SaaS), and the trade-offs would be different.
 

@@ -21,7 +21,7 @@ The system-design walk-through: requirements → estimates → high-level design
 
 - 200 msg/s × ~1 KB row ≈ 200 KB/s of Postgres writes; 10 M rows/year ≈ 10–15 GB/year with indexes. One modest RDS instance for years.
 - Fan-out: 200 msg/s × average room of 30 online members ≈ 6,000 frames/s cluster-wide — trivial for Redis pub/sub and for a few JVMs.
-- Sockets: 10k connections × ~50 KB (Tomcat + session + buffers) ≈ 0.5 GB heap across pods; 2 pods at 1 GiB each hold it with room.
+- Sockets: measured ≈ 97 KB of heap per held STOMP session on this backend (1.09 GB → 1.56 GB for 5,000 sockets, GC-noisy, buffers included — `load/connflood-result.json`, `BENCHMARKS.md`), so 10k sockets ≈ 1 GB of heap on top of the JVM's baseline. A pod in the manifests gets 1 GiB with `MaxRAMPercentage=75` (≈ 768 MB heap): that is 2,000–2,500 sockets per pod with headroom, so 10k concurrent sockets means 4–5 such pods (the HPA's session-based alternative targets 2,000 per pod for this reason) or 2 GiB pods at 2–3 replicas. Two 1 GiB pods do not hold 10k.
 - Kafka: 200 events/s × ~500 B — a rounding error; sized for durability not throughput.
 
 ## 3. High-level design

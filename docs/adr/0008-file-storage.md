@@ -1,6 +1,7 @@
 # ADR-0008: File storage behind an interface — local disk or S3-compatible
 
 **Status:** Accepted (post-Phase-4 remediation)
+Implementation superseded by ADR-0010 (Java/Spring); the decision stands, the named libraries do not. Java equivalents: `UploadController` (multipart, MIME allow-list, size cap) in place of multer; the `FileStorage` interface with `LocalFileStorage` and `S3FileStorage` (AWS SDK v2) in place of `IFileStorage`; the encrypted route is `/api/v1/uploads/encrypted` and its presign sibling.
 
 ## Problem
 Uploads (avatars, attachments, voice notes) were written by multer straight

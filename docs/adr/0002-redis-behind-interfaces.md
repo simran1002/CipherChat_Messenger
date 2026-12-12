@@ -1,6 +1,7 @@
 # ADR-0002: Coordination state in Redis, behind swappable interfaces
 
 **Status:** Accepted (Phase 2)
+Implementation superseded by ADR-0010 (Java/Spring); the decision stands, the named libraries do not. Java equivalents: the Redis primitives in `com.cipherchat.shared.redis`; cross-pod fan-out is Lettuce pub/sub in `RedisFanout` (gateway module) in place of `@socket.io/redis-adapter`.
 
 ## Problem
 Every reliability mechanism lived in per-process memory: the message

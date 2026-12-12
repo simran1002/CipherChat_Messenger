@@ -1,6 +1,6 @@
 # Deployment
 
-Three targets, one artifact: the backend container image built by `backend/Dockerfile` (multi-stage, layered jar, JRE-only, non-root) and the frontend image built by `chat-front/Dockerfile` (nginx static). Configuration is environment variables only; nothing is baked into images except the frontend's API origin (`VITE_API_URL`).
+Three targets, one artifact: the backend container image built by `backend/Dockerfile` (multi-stage, layered jar, JRE-only, non-root) and the frontend image built by `chat-front/Dockerfile` (the static bundle behind `nginxinc/nginx-unprivileged`, uid 101, port 8080). Configuration is environment variables only; nothing is baked into images except the frontend's API origin (`VITE_API_URL`).
 
 ## 1. Render (the hosted demo)
 
@@ -17,7 +17,7 @@ Deploy from the blueprint, never from hand-typed dashboard settings: the previou
 1. Render dashboard → **New** → **Blueprint** → pick `simran1002/CipherChat_Messenger` → branch `main` → **Apply**. Render creates `cipherchat-backend`, `cipherchat-frontend`, `cipherchat-db`, `cipherchat-redis`. If a service name is taken globally, Render appends a suffix; nothing else changes because every reference is by blueprint name.
 2. Wait for both web services to show **Live** (first backend build ≈ 5–8 minutes). Open the backend URL + `/actuator/health/readiness`: `{"status":"UP"}`. Open the frontend URL and register a user.
 3. Delete the old hand-configured services (the ones whose Dockerfile paths pointed at the retired layout) so nothing keeps deploying the Node build.
-4. Optional, CI-gated deploys instead of deploy-on-push: set `autoDeploy: false` in `render.yaml`, create a Deploy Hook on each service, store them as `RENDER_DEPLOY_HOOK_BACKEND` / `RENDER_DEPLOY_HOOK_FRONTEND` on the GitHub `staging` and `production` environments with variable `BACKEND_URL`, and `.github/workflows/deploy.yml` takes over.
+4. Deploys after the first one are CI-gated, not push-triggered: `render.yaml` sets `autoDeploy: false` (the blueprint's initial apply still builds and deploys once). Create a Deploy Hook on each service (service → Settings → Deploy Hook), store them as `RENDER_DEPLOY_HOOK_BACKEND` / `RENDER_DEPLOY_HOOK_FRONTEND` on the GitHub `staging` and `production` environments together with the variable `BACKEND_URL`, and `.github/workflows/deploy.yml` calls them with the git ref to build — staging on every green `main`, production on every release tag. Without hooks, ship from the dashboard's **Manual Deploy**.
 
 **Kafka.** Render does not offer Kafka. The `nokafka` profile turns off the Kafka consumers (durable notifications, audit trail, analytics) and outbox externalization; messaging, E2EE, presence and live fan-out are unaffected. To enable the Kafka path, provision a broker (Redpanda Cloud, Confluent Cloud, or any reachable cluster), set `KAFKA_BOOTSTRAP_SERVERS` on the backend service and change the profile to `prod`.
 
@@ -30,7 +30,7 @@ BASE_URL=https://<backend>.onrender.com python scripts/verify-stack.py
 
 ## 2. Docker Compose (single host, staging, demos)
 
-`docker-compose.yml` is the complete stack with health-gated startup; `docker-compose.scale.yml` adds nginx `least_conn` and replicas. See `LOCAL_DEVELOPMENT.md`. For a real host: set `JWT_SECRET`, `SEAL_SECRET`, `DATABASE_PASSWORD`, `CORS_ALLOWED_ORIGINS`, `PUBLIC_BASE_URL`, `COOKIE_SECURE=true`, terminate TLS in front (Caddy/Traefik/nginx), and keep the Postgres volume on durable storage with a backup job.
+`docker-compose.yml` is the complete stack with health-gated startup; `docker-compose.scale.yml` adds nginx `least_conn` and replicas. See `LOCAL_DEVELOPMENT.md`. For a real host: set `JWT_SECRET`, `SEAL_SECRET`, `DATABASE_PASSWORD`, `CORS_ALLOWED_ORIGINS`, `PUBLIC_BASE_URL`, `COOKIE_SECURE=true`, terminate TLS in front (Caddy/Traefik/nginx), and keep the Postgres volume on durable storage with a backup job. Postgres and Redis are published on `127.0.0.1` only (Kafka's host listener on 29092 and MinIO's ports stay host-wide for IDE tools; bind them the same way on a shared host).
 
 ## 3. AWS (Kubernetes) — the production shape
 
@@ -48,18 +48,32 @@ Route53 ─▶ ALB (ACM TLS, idle 3600s for WS) ─▶ EKS
 
 ```bash
 cd infrastructure/terraform
+cp backend.tf.example backend.tf                  # remote state (S3 + DynamoDB lock) — edit the names, see the file
 terraform init
-terraform apply -var-file=environments/dev.tfvars     # or prod.tfvars
+terraform apply -var-file=environments/dev.tfvars
 terraform output -json > ../kubernetes/tf-outputs.json
 ```
+
+Only `environments/dev.tfvars` is committed. For another environment create, say, `environments/prod.tfvars` next to it with `environment = "prod"` and production sizes (`node_instance_types`, `node_min`/`node_max`, `db_instance_class`, `redis_node_type`, `kafka_instance_type`, `frontend_origins`); `environment = "prod"` is what switches on Multi-AZ, failover, deletion protection and 14-day backups. Two variables to set deliberately: `cluster_endpoint_public_access_cidrs` (default `0.0.0.0/0` — the EKS API endpoint is reachable from anywhere and protected by IAM alone; narrow it to your VPN/CI egress ranges) and `az_count` (default 3; the zone names come from `data.aws_availability_zones`, so the configuration works unchanged in any region). State: `backend.tf` is created from `backend.tf.example` (S3 bucket + DynamoDB lock table, created once by hand); it holds no secrets, so commit it once the bucket exists or keep it local. CI validates with `terraform init -backend=false` and needs neither.
 
 Creates VPC (3 AZ, private/public/database subnets), EKS with IRSA, RDS (encrypted, master password in Secrets Manager, `max_connections=400`), ElastiCache (TLS, failover in prod), MSK (RF 3, `min.insync.replicas=2`, JMX/Node exporters), the uploads bucket (private, SSE, CORS for presigned PUT), the backend IRSA role scoped to `uploads/*`, and the JWT/SEAL secrets.
 
 ### Deploy — `infrastructure/kubernetes`
 
-1. Fill `configmap.yaml` from the Terraform outputs (`DATABASE_URL`, `REDIS_URL`, `KAFKA_BOOTSTRAP_SERVERS`, `S3_BUCKET`, IRSA role ARN on the ServiceAccount, ACM certificate ARN on the Ingress).
-2. Secrets: install External Secrets Operator and point it at the two Secrets Manager entries (app secret, RDS master), or create `cipherchat-backend-secrets` by hand for a dev cluster (template in `secret.yaml`).
-3. `kubectl apply -k infrastructure/kubernetes`.
+`kubectl apply -k infrastructure/kubernetes` applies what `kustomization.yaml` lists. Three things are deliberately **not** in it and are supplied first:
+
+1. **The Secret.** `secret.yaml` is no longer a resource: a template of `REPLACE-ME` values applied on every deploy would overwrite the real Secret. Create `cipherchat-backend-secrets` once (after `kubectl apply -f infrastructure/kubernetes/namespace.yaml`), either by hand —
+   ```bash
+   kubectl -n cipherchat create secret generic cipherchat-backend-secrets \
+     --from-literal=JWT_SECRET="$(openssl rand -base64 48)" \
+     --from-literal=SEAL_SECRET="$(openssl rand -base64 48)" \
+     --from-literal=DATABASE_USER=cipherchat \
+     --from-literal=DATABASE_PASSWORD="$(aws secretsmanager get-secret-value --secret-id "$(terraform output -raw database_master_secret_arn)" --query SecretString --output text | jq -r .password)" \
+     --from-literal=AI_API_KEY=""
+   ```
+   — or with External Secrets Operator pointed at the two Secrets Manager entries Terraform creates (`app_secret_arn` → `JWT_SECRET`/`SEAL_SECRET`, `database_master_secret_arn` → the RDS credentials). `examples/secret.example.yaml` shows the exact keys the Deployment's `secretRef` expects; it is an example and is never applied.
+2. **Account-specific values.** Edit `configmap.yaml` from the Terraform outputs (`DATABASE_URL`, `REDIS_URL` — `rediss://`, ElastiCache runs with transit encryption — `KAFKA_BOOTSTRAP_SERVERS`, `S3_BUCKET`, the public hostnames). The IRSA role ARN on the ServiceAccount and the ACM certificate ARN on the Ingress carry `ACCOUNT_ID` placeholders in the committed manifests; `deploy.yml` fills them from the environment variables `BACKEND_IRSA_ROLE_ARN` and `ACM_CERTIFICATE_ARN` with `kustomize edit add patch` before applying, and prints a warning when either is unset. For a manual deploy do the same, or edit the two files.
+3. **The image tag.** The Deployments use the mutable `main` tag through the `images:` block of `kustomization.yaml` (hence `imagePullPolicy: Always`); `deploy.yml` pins both images to `sha-<commit>` or the release version with `kustomize edit set image`. Manually: `kustomize edit set image ghcr.io/<owner>/cipherchat-backend=ghcr.io/<owner>/cipherchat-backend:<tag>` (same for the frontend), then `kubectl apply -k .`.
 
 What the manifests encode and why:
 
@@ -69,27 +83,27 @@ What the manifests encode and why:
 | `terminationGracePeriodSeconds: 45` + `preStop sleep 5` | ALB stops routing before SIGTERM; Spring's graceful shutdown (30 s) drains in-flight requests |
 | startup / liveness / readiness probes on Actuator | readiness includes DB and Redis — a pod that lost either stops taking traffic; Kafka is reported in `/actuator/health` but does not gate readiness (sends work through a broker outage via the outbox) |
 | no CPU limit, memory limit 1 Gi, `MaxRAMPercentage=75` | avoid CFS throttling on latency-sensitive WS traffic; JVM sized to the cgroup |
-| `readOnlyRootFilesystem`, non-root, drop ALL caps | least privilege |
+| `readOnlyRootFilesystem`, non-root (backend uid 10001, pinned in its Dockerfile; frontend uid 101 of `nginx-unprivileged` on port 8080 with `emptyDir` mounts for `/tmp` and `/var/cache/nginx`), drop ALL caps | least privilege |
 | PDB `minAvailable: 1`, zone spread | survive node drains and AZ loss |
 | HPA 2–10 on CPU 65 % (WS-sessions metric documented) | connection-bound service |
 | ALB `idle_timeout 3600`, target-type `ip` | long-lived WebSockets |
 
 ### CI/CD — `.github/workflows/`
 
-**`ci.yml` (every push and PR).** Backend: Spotless, unit tests, Testcontainers integration suites against real Postgres 17, Redis 7 and Kafka, merged JaCoCo gate. Frontend: lint, typecheck, Vitest, production build. Security: Trivy over the Maven tree (resolved into `~/.m2` first, scanned offline so Maven Central rate limits cannot fail the job) and the npm lockfile, uploaded as SARIF. Infra: kubeconform against the 1.30 schemas, `terraform fmt`/`validate` with no backend, Compose config for every profile. Images: built, scanned (HIGH/CRITICAL, fixed-only, blocking) and, on `main` only, pushed to GHCR as `sha-<commit>` and `main`; then `deploy.yml` runs for the **staging** environment.
+**`ci.yml` (every push and PR).** Backend: Spotless, unit tests, Testcontainers integration suites against real Postgres 17, Redis 7 and Kafka, merged JaCoCo gate. Frontend: lint, typecheck, Vitest, production build. Security: Trivy over the Maven tree (resolved into `~/.m2` first, scanned offline so Maven Central rate limits cannot fail the job) and the npm lockfile, uploaded as SARIF. Infra: kubeconform against the 1.30 schemas, `terraform fmt`/`validate` with no backend, Compose config for every profile. Images: built, scanned (HIGH/CRITICAL, fixed-only, blocking) and, on `main` only, pushed to GHCR as `sha-<commit>` and `main`; then `deploy.yml` runs for the **staging** environment. The frontend image bakes its API origin from the repository variable `FRONTEND_API_URL` (build-arg `VITE_API_URL`); when the variable is unset the job prints a warning and bakes `http://localhost:8080`, which is right only for a local stack.
 
-**`release.yml` (tag `vX.Y.Z`).** The tag becomes the Maven version (`versions:set`) so the jar and `/actuator/info` carry it. Images are pushed as `X.Y.Z`, `X.Y`, `sha-<commit>` and, for non-prereleases, `latest`; each is scanned again and gets a CycloneDX SBOM. A GitHub Release is created with generated notes (categories in `.github/release.yml`), the jar, both SBOMs and `SHA256SUMS.txt`. Finally `deploy.yml` runs for **production**, which should require a reviewer (Settings → Environments → production → Required reviewers).
+**`release.yml` (tag `vX.Y.Z`).** The tag becomes the Maven version (`versions:set`) so the jar and `/actuator/info` carry it. Images are built, scanned first (a HIGH/CRITICAL finding with a fix blocks the push), then pushed as `X.Y.Z`, `X.Y`, `sha-<commit>` and, for non-prereleases, `latest`, and each gets a CycloneDX SBOM. A GitHub Release is created with generated notes (categories in `.github/release.yml`), the jar, both SBOMs and `SHA256SUMS.txt`. Finally `deploy.yml` runs for **production**, which should require a reviewer (Settings → Environments → production → Required reviewers).
 
 **`deploy.yml` (reusable and manual).** Inputs: `environment`, `image_tag`, `git_ref`. Two targets, each active only when its configuration exists on the GitHub environment:
 
 | Target | Configuration | Behaviour |
 |---|---|---|
 | Render | secret `RENDER_DEPLOY_HOOK_BACKEND` (and `RENDER_DEPLOY_HOOK_FRONTEND`), variable `BACKEND_URL` | POSTs the hook with `ref=<git_ref>`, then polls `/actuator/health/readiness` for up to 10 minutes and prints `/actuator/info` |
-| Kubernetes | variable `EKS_CLUSTER_NAME` (+ `AWS_REGION`), secret `AWS_DEPLOY_ROLE_ARN` | OIDC to AWS, `kustomize edit set image` to the tag, `kubectl apply -k`, waits for both rollouts, smoke-checks readiness inside the pod |
+| Kubernetes | variable `EKS_CLUSTER_NAME` (+ `AWS_REGION`; optional `BACKEND_IRSA_ROLE_ARN`, `ACM_CERTIFICATE_ARN`), secret `AWS_DEPLOY_ROLE_ARN` | OIDC to AWS, `kustomize edit set image` to the tag, ARN patches, `kustomize build` as a dry check, `kubectl apply -k`, waits for both rollouts, smoke-checks readiness inside the pod |
 
-Rollback is the manual form of the same workflow with an older `image_tag`. `render.yaml` sets `autoDeploy: false` so Render ships only what CI has passed; create the hooks in the Render dashboard (service → Settings → Deploy Hook) and paste them into the GitHub environment secrets.
+Rollback is the manual form of the same workflow with an older `image_tag`. `render.yaml` sets `autoDeploy: false` so Render ships only what CI has passed; create the hooks in the Render dashboard (service → Settings → Deploy Hook) and paste them into the GitHub environment secrets. Deploys to one environment are serialised and never cancelled mid-way (`concurrency: deploy-<environment>`, `cancel-in-progress: false`); a release run is likewise never cancelled by a later tag.
 
-**`codeql.yml`** runs security-extended queries for Java and TypeScript on push, PR and weekly. **Dependabot** opens grouped weekly PRs for Maven, npm, Docker base images and Actions.
+**`codeql.yml`** runs security-extended queries for Java and TypeScript on push, PR and weekly. **Dependabot** opens grouped monthly PRs for Maven, npm, Docker base images and Actions.
 
 ## Operations checklist
 

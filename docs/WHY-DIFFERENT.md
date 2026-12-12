@@ -58,28 +58,37 @@ presence Redis, monthly partitioning of `messages`, multi-device E2EE
 identities. Each is listed in `SYSTEM_DESIGN.md` §10 with the trigger that
 would justify it.
 
-## Measured — on the previous implementation
+## Measured — which numbers belong to which implementation
 
-The numbers below were measured on the Node/Socket.IO implementation this
-system replaced, on one Windows laptop with everything co-located. They are
-kept because they are real, and labelled because they belong to that
-implementation. The Java backend's own measurements (latency at a fixed
-message rate, 5,000-socket connection density, broadcast cost per room
-size) are in [BENCHMARKS.md](BENCHMARKS.md).
+Two sets of figures exist and they must not be read as one.
+
+**The Java backend (current), measured 2026-09-05/06 on one laptop.** Method,
+caveats and raw results: [BENCHMARKS.md](BENCHMARKS.md), `load/` and the
+README's *Verification status* table.
 
 | Measurement | Result |
 |---|---|
-| Connection density, one pod (`scripts/connflood.mts`) | **10,000 / 10,000 held, zero failures**, 470 MB RSS (~47 KB/socket); message probe through the held load ACKed 200/200 at p50 43 ms / p95 95 ms |
-| k6, 50 VUs across 10 rooms via the LB | ACK p95 **176 ms** (p50 19 ms), 100 % checks |
-| k6, 50 VUs in one hot room (50× fan-out) | p95 2.55 s — fan-out, not message rate, is the cost driver |
-| Failover, socket-owning pod killed mid-stream | 60/60 exactly once, gap-free sequences, gap ≈ 2.4 s |
+| k6, 30 senders in 5 rooms (`load/k6-stomp.js`), 43 msg/s sustained on one pod | send → ACK **p50 23 ms / p95 54 ms**; send → broadcast on another socket p50 27 ms / p95 64 ms; 2,940 / 2,940 sends acknowledged, 0 duplicates persisted |
+| Connection density, one pod (`load/connflood.py`, result in `load/connflood-result.json`) | **5,000 / 5,000 STOMP sockets opened and held, 0 failures**; ≈ 97 KB heap per socket (GC-noisy: 1.09 GB → 1.56 GB); a broadcast to all 5,000 subscribers of one room reaches 100 % of them at p50 1.0 s / p95 6.6 s — the serial cost of one very large room on the simple broker |
+| 10,000 sockets | not completed: the shared Docker Desktop VM stalled under the connect storm while the gateway itself held 5,000 without a failure, so the ceiling found is the VM's, not the gateway's |
+| Failover, the replica holding the sender's socket SIGKILLed after 20 acknowledged messages (`scripts/verify-failover.py`) | reconnect to the survivor in ≈ 0.5 s; all 60 messages exactly once, in order, sequences 1–60 |
 
-The design carried forward the fixes those runs forced (bounded/throttled
-roster broadcasts, seeded sequence counters, idempotent retries) and replaced
-the one component that made the hot-room ceiling what it was — a single
-event loop doing every socket write — with virtual-thread request handling
-and per-pod STOMP brokers fed by Redis. Re-measuring is the next step, and
-the claim until then is the design, not the number.
+**The previous Node/Socket.IO implementation (replaced — ADR-0010), same
+laptop, kept only as history:** 10,000 / 10,000 sockets held on one process at
+~47 KB RSS each; k6 ACK p95 176 ms across 10 rooms; p95 2.55 s in one
+50-member hot room; 60/60 exactly once through a pod kill with a ≈ 2.4 s gap.
+The tooling that produced those runs was removed together with that backend,
+so none of them can be re-run from this repository, and none of them is a
+claim about the current system. Where a page needs a socket-density number for
+the Java stack, the number is 5,000.
+
+What carried over from those runs is design, not figures: bounded and
+throttled roster broadcasts, sequence counters seeded from the database,
+idempotent retries — and the replacement of the single event loop that set
+the hot-room ceiling with virtual-thread request handling and per-pod STOMP
+brokers fed by Redis. The cost that remains is the one the Java benchmark
+exposed: one very large room on the in-memory simple broker, which is why
+large rooms are the stated trigger for sharded delivery.
 
 ## The engineering signals a reviewer can check
 

@@ -13,7 +13,7 @@ Base path `/api/v1`. Authoritative, always-current reference: **`/v3/api-docs`**
     "code": "replayed_counter", "timestamp": "2026-09-03T10:11:12Z", "requestId": "…" }
   ```
 
-  Validation failures (`400 validation_failed`) add `"fields": {"email": "must be a well-formed email address"}`. Stable `code` values the client keys on: `bad_credentials`, `2fa_bad_code`, `2fa_pending_invalid`, `refresh_invalid`, `rate_limited`, `invalid_message`, `not_participant`, `replayed_counter`, `forbidden`, `*_not_found`, `ai_not_configured`, `ai_unavailable`, `presign_unsupported`, `unsupported_media_type`, `file_too_large`.
+  Validation failures (`400 validation_failed`) add `"fields": {"email": "must be a well-formed email address"}`. Stable `code` values the client keys on: `bad_credentials`, `2fa_bad_code`, `2fa_pending_invalid`, `refresh_invalid`, `rate_limited`, `invalid_message`, `not_participant`, `replayed_counter`, `forbidden`, `*_not_found`, `ai_not_configured`, `ai_unavailable`, `presign_unsupported`, `unsupported_media_type`, `file_too_large`, `pii_detected`, `invalid_sync`, `invalid_scope`, `invalid_transcript`, `transcript_too_long`.
 - **Pagination**: cursor-based. Rooms: `?before=<sequenceNumber>&limit=50` → `{messages, chatroom, cursor:{nextCursor, hasMore, limit}}`. DMs: `?before=<messageId>`.
 - **Idempotency**: sends accept `clientMessageId` (UUID); a retry returns the original with `duplicate: true`.
 - **Correlation**: send `X-Request-Id`; it is echoed and appears in problem bodies and logs.
@@ -29,7 +29,9 @@ Base path `/api/v1`. Authoritative, always-current reference: **`/v3/api-docs`**
 | POST | `/refresh` | cookie → `{token}`; rotates the cookie |
 | POST | `/logout` | revokes this session |
 | POST | `/password` | `{currentPassword, newPassword}`; signs out other devices |
-| GET / DELETE | `/sessions`, `/sessions/{id}` | list / revoke devices |
+| GET | `/sessions` | every live session (device) of the caller, the current one flagged |
+| DELETE | `/sessions` · `/sessions/{id}` | sign out everywhere else (the current session survives) · revoke one session (404 `session_not_found`) |
+| GET | `/2fa/status` | `{enabled: boolean}` |
 | POST | `/2fa/setup`, `/2fa/enable`, `/2fa/disable` | enrol (otpauth URI), confirm (returns backup codes once), disable (password + code) |
 
 ### Users — `/users`
@@ -51,12 +53,17 @@ Base path `/api/v1`. Authoritative, always-current reference: **`/v3/api-docs`**
 | PUT / DELETE | `/messages/{id}` | edit (author only) / delete (author only) |
 | POST | `/messages/{id}/pin` · `/react` `{emoji}` · `/delivered` | toggle pin · toggle reaction · delivery receipt |
 
+### Sync — `/sync` (delta sync for reconnecting clients, ADR-0014)
+| Method | Path | Notes |
+|---|---|---|
+| POST | `/rooms` | body `{rooms: {"<roomId>": <lastSeenSequence>, …}, maxPerRoom?}` — at most 100 rooms; `maxPerRoom` 1–500, default 200. Response `{rooms: [{room, msgs: [{s, i, u, n, t, k, b, r, e, c}], w, m, d}]}` — per room only the messages with sequence > cursor (`s` sequence, `i` id, `u` sender id, `n` name, `t` epoch ms, `k` type, `b` body, `r` reply-to id, `e` edited, `c` clientMessageId), `w` the room's current max sequence, `m` more remain after this page, `d` access denied (reported per room; the call itself never 403s). Content negotiation by `Accept`: `application/cbor` returns the same structure in CBOR, anything else JSON. 400 `invalid_sync` on an empty or oversized cursor map |
+
 ### Conversations (E2EE DMs) — `/conversations`
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/` | `[{id, participant, lastMessage:{message, encrypted, createdAt}, lastMessageAt}]` — content-free for encrypted rows |
 | POST | `/` | `{targetUserId}` → 201 (get-or-create, symmetric) |
-| GET | `/{id}/messages?before&limit` | `{messages, participant, cursor}`; each message is `type: e2ee/v1` + `envelope` or `plaintext-legacy` + `message` |
+| GET | `/{id}/messages?before&limit` | `{messages, participant, cursor}`; each message is `type: e2ee/v1` + `envelope` or `plaintext-legacy` + `message`. The envelope's `v` is `1` (HMAC-chain sessions, ADR-0003) or `2` (Double Ratchet sessions, ADR-0011) — same `type`, same replay index; `EnvelopeValidator` rejects any other version |
 | POST | `/{id}/messages` | `{clientMessageId?, envelope}` or `{clientMessageId?, message}` — exactly one; 409 `replayed_counter` on a reused `(sessionId, ctr)` |
 
 ### Keys — `/keys`
@@ -68,11 +75,11 @@ Base path `/api/v1`. Authoritative, always-current reference: **`/v3/api-docs`**
 ### Uploads — `/uploads`
 | POST | `/` | multipart `file`; MIME allow-list; 10 MB → `{url, fileName, mimeType, fileSize}` |
 |---|---|---|
-| POST | `/encrypted` | `application/octet-stream` blob → `{url, fileSize}` |
+| POST | `/encrypted` | `multipart/form-data` with one part named `file` whose content type is `application/octet-stream` (anything else → 415 `unsupported_media_type`; no metadata is stored or echoed) → `{url, fileSize}` |
 | POST | `/encrypted/presign` | `{size}` → `{uploadUrl, headers, url, expiresSeconds}`; 501 on the local driver |
 
-### AI — `/ai` (rooms only; DMs are E2EE)
-`POST /rooms/{roomId}/summarize {limit?}` · `POST /rooms/{roomId}/suggest-reply` · `POST /tone {message}`. 20/min per user; 503 when unconfigured or the circuit is open.
+### AI — `/ai` (server-readable rooms; DMs only through client-side redaction)
+`POST /rooms/{roomId}/summarize {limit?}` · `POST /rooms/{roomId}/suggest-reply` · `POST /tone {message}` · `POST /summarize-redacted {scope: "room"|"dm", scopeId, policyVersion, transcript: [{who, text}], entityCounts}` — the last takes a transcript the **client** has already decrypted (DMs) and redacted (ADR-0013); the server re-scans it and answers **422 `pii_detected`** if anything survived, 400 `invalid_scope` / `invalid_transcript` / `transcript_too_long` / `line_too_long` on malformed input, and for `scope: "room"` checks the caller's membership of `scopeId`. Every AI endpoint shares the per-user Redis rate bucket; 503 when unconfigured or the circuit is open.
 
 ### Notifications — `/notifications`
 `GET /?limit` · `GET /unread-count` · `POST /{id}/read` · `POST /read-all`.

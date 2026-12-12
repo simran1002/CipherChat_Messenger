@@ -1,6 +1,7 @@
 # ADR-0006: Content-free observability — prom-client + in-app JSON dashboard
 
 **Status:** Accepted (Phase 2)
+Implementation superseded by ADR-0010 (Java/Spring); the decision stands, the named libraries do not. Java equivalents: Micrometer meters registered in `AppMetrics` and exposed by Actuator at `/actuator/prometheus` in place of prom-client; the in-app JSON dashboard is `GET /api/v1/analytics/metrics` (`MetricsController`).
 
 ## Problem
 The original metrics module was a per-process singleton served from one

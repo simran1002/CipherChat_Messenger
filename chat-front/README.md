@@ -1,175 +1,51 @@
-# CipherChat - Modern Secure Messaging App
+# CipherChat — web client
 
-A beautiful, modern real-time messaging application built with React, featuring end-to-end encryption and a stunning user interface.
+React 18 + TypeScript single-page app built with Vite. It is a thin client of the Java backend in `../backend`: REST under `/api/v1`, STOMP over WebSocket at `/ws`, and all end-to-end encryption for DMs runs here, in the browser.
 
-## ✨ Features
+## Run it
 
-### 🎨 Modern UI/UX
-- **Beautiful Design**: Clean, modern interface with smooth animations
-- **Responsive Layout**: Works perfectly on desktop, tablet, and mobile
-- **Dark/Light Theme Support**: Elegant color schemes
-- **Smooth Animations**: Framer Motion powered transitions
-- **Loading States**: Beautiful loading indicators and skeleton screens
-
-### 💬 Chat Features
-- **Real-time Messaging**: Instant message delivery with Socket.IO
-- **Group Chatrooms**: Create and join multiple chatrooms
-- **Typing Indicators**: See when others are typing
-- **Message Timestamps**: Track when messages were sent
-- **User Avatars**: Visual user identification
-- **Auto-scroll**: Messages automatically scroll to bottom
-
-### 🔐 Security
-- **End-to-End Encryption**: Secure message transmission
-- **JWT Authentication**: Secure user authentication
-- **Protected Routes**: Automatic redirect for unauthorized access
-
-### 🚀 Performance
-- **Optimized Rendering**: Efficient React components
-- **Lazy Loading**: Components load as needed
-- **Smooth Scrolling**: Optimized chat experience
-
-## 🛠️ Tech Stack
-
-- **Frontend**: React 18, React Router v6
-- **Styling**: Tailwind CSS, Custom CSS
-- **Animations**: Framer Motion
-- **Icons**: Heroicons
-- **Real-time**: Socket.IO Client
-- **HTTP Client**: Axios
-- **Build Tool**: Create React App
-
-## 📦 Installation
-
-1. **Clone the repository**
-   ```bash
-   git clone <repository-url>
-   cd chat-front
-   ```
-
-2. **Install dependencies**
-   ```bash
-   npm install
-   ```
-
-3. **Start the development server**
-   ```bash
-   npm start
-   ```
-
-4. **Open your browser**
-   Navigate to `http://localhost:3000`
-
-## 🎯 Key Components
-
-### Pages
-- **IndexPage**: Beautiful landing page with features showcase
-- **LoginPage**: Modern authentication with form validation
-- **RegisterPage**: User registration with password confirmation
-- **DashboardPage**: Chatroom management with search and filtering
-- **ChatroomPage**: Real-time chat interface with message bubbles
-
-### Components
-- **Header**: Navigation bar with user menu and logout
-- **Toaster**: Modern notification system with animations
-
-### Styling
-- **Tailwind CSS**: Utility-first CSS framework
-- **Custom Components**: Reusable styled components
-- **Animations**: Smooth transitions and micro-interactions
-
-## 🎨 Design System
-
-### Colors
-- **Primary**: Blue gradient (#0ea5e9 to #0284c7)
-- **Secondary**: Purple gradient (#d946ef to #c026d3)
-- **Gray Scale**: Neutral colors for text and backgrounds
-
-### Typography
-- **Font**: Inter (Google Fonts)
-- **Weights**: 300, 400, 500, 600, 700
-
-### Components
-- **Buttons**: Primary, Secondary, and Outline variants
-- **Cards**: Elevated containers with hover effects
-- **Inputs**: Styled form fields with focus states
-- **Messages**: Bubble-style chat messages
-
-## 🔧 Configuration
-
-### Tailwind CSS
-The project uses a custom Tailwind configuration with:
-- Custom color palette
-- Custom animations
-- Responsive breakpoints
-- Form styling plugin
-
-### Environment Variables
-Create a `.env` file in the root directory:
-```env
-REACT_APP_API_URL=https://cipherchat-messenger.onrender.com
+```bash
+npm ci
+npm run dev          # http://localhost:3000
 ```
 
-## 📱 Responsive Design
+`npm run dev` expects a backend on `http://localhost:8080` (`docker compose up postgres redis kafka` + `./mvnw spring-boot:run` in `../backend`, or the whole stack with `docker compose up`). The dev server proxies `/api`, `/uploads`, `/actuator` and `/ws` to it (`vite.config.ts`), so a fresh clone needs no `.env` and CORS never enters the picture in development.
 
-The application is fully responsive with breakpoints:
-- **Mobile**: < 640px
-- **Tablet**: 640px - 1024px
-- **Desktop**: > 1024px
+| Variable | Used by | Meaning |
+|---|---|---|
+| `VITE_API_URL` | production builds (`npm run build`, `Dockerfile` build-arg) | the backend's origin, inlined into the bundle (Render passes a bare hostname and the client prepends `https://`); leave unset in dev so the proxy is used |
+| `VITE_DEV_API_TARGET` | `npm run dev` | proxy target other than `http://localhost:8080` |
+| `VITE_PORT` | `npm run dev` | dev-server port other than 3000 |
 
-## 🎭 Animations
+## Scripts
 
-### Page Transitions
-- Fade-in animations on page load
-- Slide-up effects for content
-- Scale animations for interactive elements
+| Command | What it does |
+|---|---|
+| `npm run dev` | Vite dev server with the API/WS proxy |
+| `npm test` | Vitest: components, hooks, offline queue, crypto known-answer tests |
+| `npm run lint` | ESLint over `src` |
+| `npm run typecheck` | `tsc --noEmit` |
+| `npm run build` | typecheck + production bundle in `dist/` |
+| `npm run preview` | serve the production bundle locally |
 
-### Micro-interactions
-- Button hover effects
-- Card hover animations
-- Loading spinners
-- Toast notifications
+## Where things live
 
-## 🔒 Security Features
+| Path | Contents |
+|---|---|
+| `src/crypto/` | the E2EE client: X25519/Ed25519 primitives, X3DH-lite sessions and HMAC chains (envelope v1), Double Ratchet (envelope v2), attachment encryption, safety numbers, key store and per-conversation vault — pinned to RFC 7748 / 8032 / 5869 and NIST GCM vectors, with a committed golden transcript |
+| `src/search/` | on-device full-text search over decrypted DMs (Orama in a Web Worker); index snapshots sealed with AES-GCM in IndexedDB |
+| `src/privacy/` | PII redaction in front of the LLM: stable placeholder tokens, local rehydration of the answer |
+| `src/services/` | `api.ts` (Axios with silent token refresh), `stompSocket.ts` (the STOMP adapter behind the socket API the pages use), `OfflineQueue.ts` + `backgroundSync.ts` (IndexedDB queue drained on reconnect or by the service worker), `deltaSync.ts` (CBOR delta sync), `E2EEService.ts`, `encryptedUpload.ts`, heartbeat and notification services |
+| `src/Pages/` | route components: landing, login/register, dashboard, chatroom, direct messages, profile, metrics |
+| `src/components/`, `src/hooks/`, `src/contexts/` | UI building blocks, hooks, socket/auth context |
+| `src/types/`, `src/utils/`, `src/styles/` | shared types, helpers, Tailwind layers |
 
-- **JWT Token Management**: Secure token storage and validation
-- **Protected Routes**: Automatic authentication checks
-- **Input Validation**: Client-side form validation
-- **XSS Protection**: Sanitized user inputs
+Real-time transport is STOMP over WebSocket (`@stomp/stompjs`). `src/services/stompSocket.ts` is the only file that knows this; it exposes the `on`/`emit` surface the pages were written against, and it presents the JWT in the STOMP `CONNECT` header, never in the URL.
 
-## 🚀 Performance Optimizations
+## Production image
 
-- **Code Splitting**: Lazy-loaded components
-- **Memoization**: Optimized re-renders
-- **Debounced Inputs**: Reduced API calls
-- **Efficient State Management**: Minimal re-renders
+`Dockerfile` builds the bundle with `VITE_API_URL` as a build argument and serves it from an unprivileged nginx (`nginxinc/nginx-unprivileged`, uid 101, port 8080, `/healthz` for probes). The Compose stack publishes it on `http://localhost:3000`.
 
-## 📝 Available Scripts
+## Further reading
 
-- `npm start`: Start development server
-- `npm build`: Build for production
-- `npm test`: Run test suite
-- `npm eject`: Eject from Create React App
-
-## 🤝 Contributing
-
-1. Fork the repository
-2. Create a feature branch
-3. Make your changes
-4. Add tests if applicable
-5. Submit a pull request
-
-## 📄 License
-
-This project is licensed under the MIT License.
-
-## 🙏 Acknowledgments
-
-- **Heroicons** for beautiful icons
-- **Framer Motion** for smooth animations
-- **Tailwind CSS** for utility-first styling
-- **Socket.IO** for real-time communication
-
----
-
-Built with ❤️ using modern web technologies
+Design and operations documents live in [`../docs/`](../docs/): [API](../docs/API.md) (REST + STOMP map), [ARCHITECTURE](../docs/ARCHITECTURE.md), [SECURITY](../docs/SECURITY.md) (threat model — what the client protects and what it cannot), [TESTING](../docs/TESTING.md) (unit, integration, end-to-end and scale-out layers), [LOCAL_DEVELOPMENT](../docs/LOCAL_DEVELOPMENT.md), and the ADRs under [`../docs/adr/`](../docs/adr/) — in particular 0003/0011 (E2EE), 0012 (search), 0013 (redaction) and 0014 (delta sync).

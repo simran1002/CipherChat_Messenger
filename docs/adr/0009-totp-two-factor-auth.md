@@ -1,6 +1,7 @@
 # ADR-0009: TOTP two-factor authentication with scoped pending tokens
 
 **Status:** Accepted
+Implementation superseded by ADR-0010 (Java/Spring); the decision stands, the named libraries do not. Java equivalents: TOTP verification in `TwoFactorService` (RFC 6238, checked against the RFC vectors) in place of otplib; the seed is sealed by the `SecretBox` class in place of `utils/secretBox.ts`; the pending token is issued and rejected by `JwtService`.
 
 ## Problem
 For the target customer (orgs holding sensitive conversations), a phished or
