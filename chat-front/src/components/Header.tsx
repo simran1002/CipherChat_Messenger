@@ -13,12 +13,16 @@ import {
   UserIcon,
   LockClosedIcon,
   ChartBarIcon,
+  MagnifyingGlassIcon,
+  SparklesIcon,
 } from "@heroicons/react/24/outline";
 import { useTheme } from "../contexts/ThemeContext";
 import { stringToColor, getInitials } from "../utils/helpers";
 import NotificationsPanel from "./NotificationsPanel";
 import { getApiUrl } from "../services/api";
 import notificationService from "../services/NotificationService";
+import { openAssistant, openCommandPalette } from "../utils/appBus";
+import { useAiStatus } from "../hooks/useAiStatus";
 import type { AuthUser } from "../types";
 
 interface HeaderNotification {
@@ -42,6 +46,8 @@ const Header = ({ user, onLogout }: HeaderProps) => {
   const { socket } = useSocket();
   const navigate = useNavigate();
   const { isDarkMode, toggleTheme } = useTheme();
+  // Asked only for a signed-in user; the assistant entry appears only if the server offers it
+  const canAssist = useAiStatus(Boolean(user)).has("assistant");
   const [menuOpen, setMenuOpen] = useState(false);
   const [showNotifs, setShowNotifs] = useState(false);
   const [notifications, setNotifications] = useState<HeaderNotification[]>([]);
@@ -142,6 +148,28 @@ const Header = ({ user, onLogout }: HeaderProps) => {
 
             {user ? (
               <>
+                <button
+                  type="button"
+                  onClick={() => openCommandPalette()}
+                  aria-label="Search and commands"
+                  title="Search and commands (Ctrl+K)"
+                  className="p-2 rounded-xl text-gray-400 hover:text-white hover:bg-gray-800 transition-colors"
+                >
+                  <MagnifyingGlassIcon className="w-5 h-5" aria-hidden="true" />
+                </button>
+
+                {canAssist && (
+                  <button
+                    type="button"
+                    onClick={openAssistant}
+                    aria-label="Assistant"
+                    title="Assistant: ask about your rooms"
+                    className="p-2 rounded-xl text-gray-400 hover:text-white hover:bg-gray-800 transition-colors"
+                  >
+                    <SparklesIcon className="w-5 h-5" aria-hidden="true" />
+                  </button>
+                )}
+
                 {/* DM link */}
                 <Link to="/messages" className="p-2 rounded-xl text-gray-400 hover:text-white hover:bg-gray-800 transition-colors" aria-label="Direct messages">
                   <EnvelopeIcon className="w-5 h-5" />

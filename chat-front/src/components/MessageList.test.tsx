@@ -10,8 +10,12 @@ vi.mock("../services/api", () => ({
   getApiUrl: () => API,
 }));
 
-// TranslateButton calls a third-party API on click; it is not under test here.
+// TranslateButton makes a network request on click; it is not under test here.
 vi.mock("./TranslateButton", () => ({ default: () => null }));
+// Whether translation is offered depends on the server's capabilities; not under test here.
+vi.mock("../hooks/useAiStatus", () => ({
+  useAiStatus: () => ({ status: null, known: false, loading: false, has: () => false }),
+}));
 
 // jsdom has no layout, so the real virtualizer measures a 0px viewport and renders
 // no rows. Row rendering is what these tests cover, so render every row.

@@ -20,6 +20,9 @@ import api from "../services/api";
 import { makeToast } from "../utils/toast";
 import { stringToColor, getInitials } from "../utils/helpers";
 import { isAiToneEnabled } from "../utils/aiTonePreference";
+import { useAiStatus } from "../hooks/useAiStatus";
+import { useComposeAssist } from "../hooks/useComposeAssist";
+import { ComposeMenu, ComposeNotice } from "./ai/ComposeAssist";
 import type { ReplyToRef } from "../types";
 
 const MAX_MENTIONS = 10;
@@ -144,6 +147,11 @@ const MessageInput = ({
   const trackedMentionsRef = useRef<Array<{ id: string; name: string }>>([]);
   const lastEmittedMentionsRef = useRef("");
   const localInputRef = useRef<HTMLTextAreaElement | null>(null);
+
+  // Writing help (rewrite / translate the draft): rooms only, and only when the server offers it
+  const canCompose = useAiStatus(Boolean(chatroomId)).has("compose") && Boolean(chatroomId);
+  const replaceDraft = useCallback((text: string) => onChange({ target: { value: text } }), [onChange]);
+  const composeAssist = useComposeAssist(value, replaceDraft);
 
   const setTextareaRef = (el: HTMLTextAreaElement | null) => {
     localInputRef.current = el;
@@ -395,6 +403,8 @@ const MessageInput = ({
         )}
       </AnimatePresence>
 
+      {canCompose && <ComposeNotice assist={composeAssist} />}
+
       {/* Reply preview */}
       <AnimatePresence>
         {replyTo && (
@@ -442,6 +452,7 @@ const MessageInput = ({
               <SparklesIcon className="w-5 h-5" />
             </button>
           )}
+          {canCompose && <ComposeMenu assist={composeAssist} disabled={disabled || uploading} />}
         </div>
 
         {/* @mention autocomplete */}

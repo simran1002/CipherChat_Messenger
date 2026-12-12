@@ -6,6 +6,7 @@ import api, { apiErrorMessage, getApiUrl } from "../services/api";
 import { makeToast } from "../utils/toast";
 import { stringToColor, getInitials } from "../utils/helpers";
 import TwoFactorSettings from "../components/TwoFactorSettings";
+import AccessTokens from "../components/AccessTokens";
 import type { AuthUser } from "../types";
 
 interface ProfilePageProps {
@@ -293,6 +294,7 @@ const ProfilePage = ({ setUser }: ProfilePageProps) => {
       </motion.div>
       {profile && <TwoFactorSettings initialEnabled={Boolean(profile.twoFactorEnabled)} />}
       <ActiveSessions />
+      <AccessTokens />
     </div>
   );
 };

@@ -22,6 +22,8 @@ import { stringToColor, getInitials, formatTime, formatDateDivider } from "../ut
 import { getApiUrl } from "../services/api";
 import { resolveAttachmentUrl } from "../utils/attachmentUrl";
 import TranslateButton from "./TranslateButton";
+import { useAiStatus } from "../hooks/useAiStatus";
+import { COMPOSE_MAX_CHARS } from "../utils/composeOptions";
 import type { ChatMessage, DeliveryState, ReactionEntry, ReplyToRef } from "../types";
 
 /*
@@ -238,9 +240,13 @@ interface MessageBubbleProps {
   onRetry?: (msg: ChatMessage) => void;
   searchQuery?: string;
   deliveryStatus?: Record<string, DeliveryState>;
+  /** Briefly marked after a jump (search hit, citation, mention) so the eye lands on it. */
+  highlighted?: boolean;
+  /** Offer translation (the server's compose feature is available). */
+  canTranslate?: boolean;
 }
 
-const MessageBubble = ({ msg, isOwn, currentUserId, onEdit, onDelete, onReply, onPin, onReact, onRetry, deliveryStatus }: MessageBubbleProps) => {
+const MessageBubble = ({ msg, isOwn, currentUserId, onEdit, onDelete, onReply, onPin, onReact, onRetry, deliveryStatus, highlighted, canTranslate }: MessageBubbleProps) => {
   const [showReactionPicker, setShowReactionPicker] = useState(false);
 
   const mentionsMe = Boolean(
@@ -254,7 +260,10 @@ const MessageBubble = ({ msg, isOwn, currentUserId, onEdit, onDelete, onReply, o
       // `layout`/exit animations intentionally omitted — see file header note.
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
-      className={`flex items-end gap-2 group ${isOwn ? "flex-row-reverse" : "flex-row"}`}
+      className={`flex items-end gap-2 group rounded-xl transition-colors duration-500 ${isOwn ? "flex-row-reverse" : "flex-row"} ${
+        highlighted ? "bg-amber-300/10 ring-2 ring-amber-300/60" : ""
+      }`}
+      data-highlighted={highlighted ? "true" : undefined}
       onMouseLeave={() => setShowReactionPicker(false)}
     >
       {/* Avatar on received messages */}
@@ -292,7 +301,7 @@ const MessageBubble = ({ msg, isOwn, currentUserId, onEdit, onDelete, onReply, o
 
           <div className={`flex items-center gap-1.5 mt-1 ${isOwn ? "justify-end" : "justify-start"}`}>
             {msg.edited && <span className="text-[10px] opacity-60 italic">edited</span>}
-            {msg.type === "text" && msg.message && (
+            {canTranslate && msg.type === "text" && msg.message && msg.message.length <= COMPOSE_MAX_CHARS && (
               <TranslateButton text={msg.message} messageId={msg._id} />
             )}
             <span className="text-[10px] opacity-50">{formatTime(msg.createdAt)}</span>
@@ -358,6 +367,8 @@ export interface ScrollMeta {
 
 export interface MessageListHandle {
   scrollToBottom: (smooth?: boolean) => void;
+  /** Bring a loaded message into view (centred). Returns false when it is not in the list. */
+  scrollToMessage: (messageId: string) => boolean;
 }
 
 interface MessageListProps {
@@ -381,6 +392,8 @@ interface MessageListProps {
   className?: string;
   /** Fired on every scroll: atBottom = within 80px of bottom, nearTop = within 200px of top. */
   onScrollMeta?: (meta: ScrollMeta) => void;
+  /** Message to mark visually after a jump; cleared by the parent after a moment. */
+  highlightedId?: string | null;
 }
 
 const MessageList = forwardRef<MessageListHandle, MessageListProps>(({
@@ -401,8 +414,11 @@ const MessageList = forwardRef<MessageListHandle, MessageListProps>(({
   deliveryStatus,
   className,
   onScrollMeta,
+  highlightedId,
 }, ref) => {
   const parentRef = useRef<HTMLDivElement>(null);
+  // One capability lookup for the whole list rather than one per bubble
+  const canTranslate = useAiStatus().has("compose");
 
   // Flatten messages into virtual rows (divider rows interleaved by date).
   const rows = useMemo<Row[]>(() => {
@@ -476,7 +492,17 @@ const MessageList = forwardRef<MessageListHandle, MessageListProps>(({
     step();
   }, []);
 
-  useImperativeHandle(ref, () => ({ scrollToBottom }), [scrollToBottom]);
+  const scrollToMessage = useCallback(
+    (messageId: string) => {
+      const index = rows.findIndex((row) => row.kind === "message" && row.msg._id === messageId);
+      if (index === -1) return false;
+      virtualizer.scrollToIndex(index, { align: "center" });
+      return true;
+    },
+    [rows, virtualizer]
+  );
+
+  useImperativeHandle(ref, () => ({ scrollToBottom, scrollToMessage }), [scrollToBottom, scrollToMessage]);
 
   const handleScroll = useCallback(() => {
     const el = parentRef.current;
@@ -544,6 +570,8 @@ const MessageList = forwardRef<MessageListHandle, MessageListProps>(({
             onRetry={onRetry}
             searchQuery={searchQuery}
             deliveryStatus={deliveryStatus}
+            highlighted={highlightedId === msg._id}
+            canTranslate={canTranslate}
           />
         )}
       </div>

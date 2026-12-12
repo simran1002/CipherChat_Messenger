@@ -3,6 +3,7 @@ import { BrowserRouter as Router, Routes, Route, Navigate, useParams } from "rea
 import { MotionConfig } from "framer-motion";
 import { createStompSocket } from "./services/stompSocket";
 import Header from "./components/Header";
+import AppOverlays from "./components/AppOverlays";
 import Toaster from "./components/Toaster";
 import ErrorBoundary from "./components/ErrorBoundary";
 import { ThemeProvider } from "./contexts/ThemeContext";
@@ -153,6 +154,7 @@ function App() {
         <Router>
           <div className="min-h-screen bg-gray-50 dark:bg-gray-900">
             <Header user={user} onLogout={handleLogout} />
+            {user && <AppOverlays onLogout={handleLogout} />}
             <main>
               <ErrorBoundary>
               <Suspense fallback={<FullScreenSpinner label="Loading..." />}>

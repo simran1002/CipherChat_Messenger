@@ -1,6 +1,6 @@
 import { useSocket } from "../contexts/SocketContext";
-import { useState, useEffect, useCallback, type FormEvent } from "react";
-import { Link } from "react-router-dom";
+import { lazy, Suspense, useState, useEffect, useCallback, useMemo, type FormEvent } from "react";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   PlusIcon,
@@ -11,10 +11,15 @@ import {
   UserCircleIcon,
   UsersIcon,
   LockClosedIcon,
+  SparklesIcon,
 } from "@heroicons/react/24/outline";
 import { makeToast } from "../utils/toast";
 import api, { apiErrorMessage } from "../services/api";
+import { useAiStatus } from "../hooks/useAiStatus";
 import type { Chatroom } from "../types";
+
+// Only loaded when someone actually asks to be caught up
+const CatchUpDialog = lazy(() => import("../components/ai/CatchUpDialog"));
 
 /** GET /api/v1/chatrooms rows carry membership + unread info (Phase 4). */
 type DashboardRoom = Chatroom & {
@@ -60,6 +65,9 @@ const DashboardPage = () => {
   const [showCreateForm, setShowCreateForm] = useState(false);
   // A failed load is not "no rooms" — it gets its own state with a Retry.
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [showCatchUp, setShowCatchUp] = useState(false);
+  const location = useLocation();
+  const navigate = useNavigate();
 
   const getChatrooms = useCallback(async () => {
     try {
@@ -125,6 +133,31 @@ const DashboardPage = () => {
     }
   };
 
+  // Rooms with unread messages, most unread first: what "Catch me up" summarises
+  const unreadRooms = useMemo(
+    () =>
+      chatrooms
+        .filter((room) => (room.unreadCount ?? 0) > 0)
+        .sort((a, b) => (b.unreadCount ?? 0) - (a.unreadCount ?? 0))
+        .map((room) => ({ id: room._id, name: room.name, unread: room.unreadCount ?? 0 })),
+    [chatrooms]
+  );
+  // The capability lookup is skipped entirely while there is nothing unread to summarise
+  const canCatchUp = useAiStatus(unreadRooms.length > 0).has("catch-up") && unreadRooms.length > 0;
+
+  // The command palette opens these by navigating here with a request in the router state
+  const requested = location.state as { createRoom?: boolean; catchUp?: boolean } | null;
+  const wantsCreate = requested?.createRoom === true;
+  const wantsCatchUp = requested?.catchUp === true;
+  useEffect(() => {
+    if (!wantsCreate && !(wantsCatchUp && !isLoading)) return;
+    if (wantsCreate) setShowCreateForm(true);
+    else if (canCatchUp) setShowCatchUp(true);
+    else if (unreadRooms.length === 0) makeToast("info", "You're all caught up — nothing unread.");
+    else return; // unread rooms exist but the capability answer has not arrived yet
+    navigate(location.pathname, { replace: true, state: null });
+  }, [wantsCreate, wantsCatchUp, isLoading, canCatchUp, unreadRooms.length, navigate, location.pathname]);
+
   // Unread rooms first, then newest-created first
   const filteredChatrooms = chatrooms
     .filter((chatroom) => chatroom.name.toLowerCase().includes(searchTerm.toLowerCase()))
@@ -181,15 +214,34 @@ const DashboardPage = () => {
                 {chatrooms.length} {chatrooms.length === 1 ? "room" : "rooms"} available
               </p>
             </div>
-            <motion.button
-              whileHover={{ scale: 1.05 }}
-              whileTap={{ scale: 0.95 }}
-              onClick={() => setShowCreateForm(true)}
-              className="bg-gradient-to-r from-primary-500 to-secondary-500 hover:from-primary-600 hover:to-secondary-600 text-white font-medium px-5 py-2.5 rounded-xl flex items-center space-x-2 shadow-lg shadow-primary-500/25 transition-all"
-            >
-              <PlusIcon className="w-5 h-5" />
-              <span>New Chatroom</span>
-            </motion.button>
+            <div className="flex flex-wrap items-center gap-3">
+              {canCatchUp && (
+                <button
+                  type="button"
+                  onClick={() => setShowCatchUp(true)}
+                  title="Summarise what you missed in your unread rooms"
+                  className="flex items-center gap-2 rounded-xl border border-violet-500/40 bg-violet-500/10 px-4 py-2.5 font-medium text-violet-200 transition-colors hover:bg-violet-500/20 focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-400"
+                >
+                  <SparklesIcon className="w-5 h-5" aria-hidden="true" />
+                  <span>Catch me up</span>
+                  <span className="rounded-full bg-violet-500/30 px-1.5 text-xs" aria-hidden="true">
+                    {unreadRooms.length}
+                  </span>
+                  <span className="sr-only">
+                    ({unreadRooms.length} unread room{unreadRooms.length === 1 ? "" : "s"})
+                  </span>
+                </button>
+              )}
+              <motion.button
+                whileHover={{ scale: 1.05 }}
+                whileTap={{ scale: 0.95 }}
+                onClick={() => setShowCreateForm(true)}
+                className="bg-gradient-to-r from-primary-500 to-secondary-500 hover:from-primary-600 hover:to-secondary-600 text-white font-medium px-5 py-2.5 rounded-xl flex items-center space-x-2 shadow-lg shadow-primary-500/25 transition-all"
+              >
+                <PlusIcon className="w-5 h-5" />
+                <span>New Chatroom</span>
+              </motion.button>
+            </div>
           </div>
         </div>
       </div>
@@ -288,6 +340,12 @@ const DashboardPage = () => {
             </motion.div>
           )}
         </AnimatePresence>
+
+        {showCatchUp && (
+          <Suspense fallback={null}>
+            <CatchUpDialog rooms={unreadRooms} onClose={() => setShowCatchUp(false)} onRead={() => void getChatrooms()} />
+          </Suspense>
+        )}
 
         {loadError ? (
           <div role="alert" className="text-center py-20">

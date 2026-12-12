@@ -91,7 +91,7 @@ export const getApiUrl = (): string => API_URL;
 
 /** Absolute origin for the STOMP socket (a bare "" won't build a valid ws:// URL). */
 export const getSocketUrl = (): string => API_URL || window.location.origin;
-export { refreshAccessToken };
+export { refreshAccessToken, clearSessionAndRedirect };
 
 /**
  * RFC 9457 problem body → a human message. The Java backend puts the

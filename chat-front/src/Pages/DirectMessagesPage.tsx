@@ -14,6 +14,7 @@ import {
   ShieldExclamationIcon,
   ArrowPathRoundedSquareIcon,
   TrashIcon,
+  DocumentTextIcon,
 } from "@heroicons/react/24/outline";
 import { makeToast } from "../utils/toast";
 import { sendErrorMessage } from "../utils/errorMessages";
@@ -26,7 +27,10 @@ import { useDialog } from "../hooks/useDialog";
 import E2EESetupGate from "../components/E2EESetupGate";
 import SafetyNumberModal from "../components/SafetyNumberModal";
 import EncryptionStatusModal from "../components/EncryptionStatusModal";
-import GlobalSearchModal from "../components/GlobalSearchModal";
+import { openCommandPalette } from "../utils/appBus";
+import OnDeviceSummaryDialog from "../components/OnDeviceSummaryDialog";
+import { useOnDeviceSummarizer } from "../hooks/useOnDeviceSummarizer";
+import type { TranscriptLine } from "../privacy/onDeviceSummarizer";
 import DmAttachment from "../components/DmAttachment";
 import { encryptFileForDm } from "../crypto/fileCrypto";
 import { uploadEncryptedBlob } from "../services/encryptedUpload";
@@ -174,10 +178,13 @@ const DirectMessagesPage = ({}: DirectMessagesPageProps) => {
   const [userSearch, setUserSearch] = useState("");
   const [typingUsers, setTypingUsers] = useState<TypingUser[]>([]);
   const [currentUserId, setCurrentUserId] = useState("");
+  // Summaries of a conversation are only offered where the browser can write them on this
+  // device: decrypted text is never sent to a server for it.
+  const canSummarizeOnDevice = useOnDeviceSummarizer();
+  const [summaryLines, setSummaryLines] = useState<TranscriptLine[] | null>(null);
   const [keyChangedConvs, setKeyChangedConvs] = useState<Set<string>>(new Set());
   const [showSafetyModal, setShowSafetyModal] = useState(false);
   const [showEncryptionStatus, setShowEncryptionStatus] = useState(false);
-  const [showGlobalSearch, setShowGlobalSearch] = useState(false);
   /** File name currently being encrypted & uploaded (composer pending strip). */
   const [pendingUpload, setPendingUpload] = useState<string | null>(null);
   // Local search over DECRYPTED messages. The server can't provide this —
@@ -308,6 +315,7 @@ const DirectMessagesPage = ({}: DirectMessagesPageProps) => {
     setPeerWithoutKeys(null);
     setShowDmSearch(false);
     setDmSearch("");
+    setSummaryLines(null);
     applyHistoryCursor(null);
     setIsLoadingMsgs(true);
     if (routeConversationId !== conv._id) navigate(`/messages/${conv._id}`, { replace: true });
@@ -808,18 +816,8 @@ const DirectMessagesPage = ({}: DirectMessagesPageProps) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [routeConversationId, isLoadingConvs, conversations]);
 
-  // Cmd/Ctrl+K opens the cross-conversation search — the on-device index already exists per
-  // conversation; this only broadens the query, no new indexing.
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        setShowGlobalSearch(true);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  // Cmd/Ctrl+K (handled by the app shell) opens the command palette, which on this page
+  // starts in its on-device scope: the cross-conversation search of the local index.
 
   const toggleRatchet = () => {
     const next = !ratchetOptIn;
@@ -915,7 +913,7 @@ const DirectMessagesPage = ({}: DirectMessagesPageProps) => {
           </div>
           <div className="flex items-center gap-1.5">
             <button
-              onClick={() => setShowGlobalSearch(true)}
+              onClick={() => openCommandPalette("device")}
               className="p-2 hover:bg-gray-700 rounded-lg text-gray-400 hover:text-white transition-colors"
               aria-label="Search all conversations"
               title="Search all your conversations on this device (⌘K / Ctrl+K)"
@@ -989,6 +987,27 @@ const DirectMessagesPage = ({}: DirectMessagesPageProps) => {
               <p className="text-xs text-gray-500 truncate">{activeConv.participant?.email}</p>
             </div>
             <div className="ml-auto flex items-center gap-1">
+              {canSummarizeOnDevice && (
+                <button
+                  onClick={() => {
+                    const me = currentUserId || getCurrentUserId() || "";
+                    const lines: TranscriptLine[] = [];
+                    for (const m of messages) {
+                      if (m._pending || m.undecryptable) continue;
+                      const content = parseDmContent(m.message);
+                      if (content.t !== "text" || !content.text.trim()) continue;
+                      lines.push({ who: m.userId === me ? "Me" : (m.name ?? activeConv.participant?.name ?? "Them"), text: content.text });
+                    }
+                    if (lines.length === 0) makeToast("info", "There is no readable text in this conversation to summarise yet.");
+                    else setSummaryLines(lines);
+                  }}
+                  className="p-2 hover:bg-gray-700 rounded-lg transition-colors"
+                  aria-label="Summarise on this device"
+                  title="Summarise this conversation on this device (nothing is sent to a server)"
+                >
+                  <DocumentTextIcon className="w-5 h-5 text-gray-400" />
+                </button>
+              )}
               <button
                 onClick={() => {
                   setShowDmSearch((v) => {
@@ -1337,20 +1356,21 @@ const DirectMessagesPage = ({}: DirectMessagesPageProps) => {
         />
       )}
 
+      {summaryLines && activeConv && (
+        <OnDeviceSummaryDialog
+          key={activeConv._id}
+          lines={summaryLines}
+          peerName={activeConv.participant?.name ?? "this contact"}
+          onClose={() => setSummaryLines(null)}
+        />
+      )}
+
       {showEncryptionStatus && activeConv?.participant && (
         <EncryptionStatusModal
           conversationId={activeConv._id}
           peerName={activeConv.participant.name}
           onClose={() => setShowEncryptionStatus(false)}
           onUpgrade={convOnRatchet ? undefined : upgradeToRatchet}
-        />
-      )}
-
-      {showGlobalSearch && (
-        <GlobalSearchModal
-          conversations={conversations}
-          onClose={() => setShowGlobalSearch(false)}
-          onJump={(conv) => void openConversation(conv)}
         />
       )}
     </div>

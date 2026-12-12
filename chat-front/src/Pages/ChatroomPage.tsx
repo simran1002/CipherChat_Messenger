@@ -1,6 +1,6 @@
 import { useSocket } from "../contexts/SocketContext";
 import { useState, useEffect, useRef, useCallback, type FormEvent } from "react";
-import { useParams, Link, useNavigate } from "react-router-dom";
+import { useParams, Link, useLocation, useNavigate } from "react-router-dom";
 import {
   ArrowLeftIcon,
   UsersIcon,
@@ -26,7 +26,11 @@ import MessageSearchBar from "../components/MessageSearchBar";
 import ScrollToBottomFAB from "../components/ScrollToBottomFAB";
 import AICoPilot from "../components/AICoPilot";
 import RoomMembersPanel from "../components/RoomMembersPanel";
+import RoomSearchResults, { type RoomSearchState } from "../components/ai/RoomSearchResults";
+import { availableSearchModes } from "../components/ai/searchLabels";
 import { catchUpRoom } from "../services/deltaSync";
+import { aiErrorFrom, searchRoomMessages, type SearchMode } from "../services/aiApi";
+import { useAiStatus } from "../hooks/useAiStatus";
 import type {
   AuthUser,
   ChatMessage,
@@ -39,6 +43,15 @@ import type {
 } from "../types";
 
 const MESSAGES_PER_PAGE = 50;
+/** A jump to an older message loads the page around it: this many newer messages come with it. */
+const JUMP_CONTEXT_AFTER = 25;
+const HIGHLIGHT_MS = 2500;
+
+/** Router state that asks the room to open on a particular message. */
+function readJumpTarget(state: unknown): number | null {
+  const seq = (state as { jumpToSeq?: unknown } | null)?.jumpToSeq;
+  return typeof seq === "number" && Number.isFinite(seq) && seq > 0 ? seq : null;
+}
 
 interface ChatroomPageProps {
   user: AuthUser | null;
@@ -108,6 +121,12 @@ const ChatroomPage = ({ user }: ChatroomPageProps) => {
   // Route guarantees the param (/chatroom/:chatroomId)
   const chatroomId = useParams().chatroomId as string;
   const navigate = useNavigate();
+  const location = useLocation();
+  const aiStatus = useAiStatus();
+  // Room search goes through the hybrid endpoint when the server offers it; the older
+  // per-room endpoint is only the fallback for a server that does not.
+  const useAiSearch = aiStatus.has("search");
+  const searchModes = useAiSearch ? availableSearchModes(aiStatus.status?.embeddings === true) : undefined;
 
   // Core state
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -136,6 +155,22 @@ const ChatroomPage = ({ user }: ChatroomPageProps) => {
   const [unreadCount, setUnreadCount] = useState(0);
   const [expiresIn, setExpiresIn] = useState<number | null>(null);
   const [showAI, setShowAI] = useState(false);
+  const [roomSearch, setRoomSearch] = useState<RoomSearchState | null>(null);
+  const roomSearchAbortRef = useRef<AbortController | null>(null);
+
+  // Jump to a message by sequence number (citations, search hits, mentions)
+  const [jumpTarget, setJumpTarget] = useState<number | null>(null);
+  const [isJumping, setIsJumping] = useState(false);
+  const [highlightId, setHighlightId] = useState<string | null>(null);
+  const [jumpAnnouncement, setJumpAnnouncement] = useState("");
+  // Detached: the list shows an older page that is not connected to the newest messages
+  const [isDetached, setIsDetached] = useState(false);
+  const detachedRef = useRef(false);
+  const jumpLoadingRef = useRef(false);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const messagesRef = useRef<ChatMessage[]>([]);
+  // A jump requested by the navigation that opened this room; handled once history has loaded
+  const initialJumpRef = useRef<number | null>(readJumpTarget(location.state));
 
   // Cursor pagination (infinite scroll up): no params = newest 50, ascending.
   const [isLoadingMore, setIsLoadingMore] = useState(false);
@@ -198,6 +233,7 @@ const ChatroomPage = ({ user }: ChatroomPageProps) => {
    */
   const catchUpAfterReconnect = async () => {
     if (!chatroomId || latestSeqRef.current <= 0) return; // nothing loaded yet: the initial load covers it
+    if (detachedRef.current) return; // an older page is on screen: returning to the latest reloads it
     try {
       const delta = await catchUpRoom(chatroomId, latestSeqRef.current);
       if (delta.denied || delta.messages.length === 0) return;
@@ -235,8 +271,8 @@ const ChatroomPage = ({ user }: ChatroomPageProps) => {
     cursorRef.current = { nextCursor: next, hasMore: more };
   };
 
-  /** Initial load: newest MESSAGES_PER_PAGE messages, ascending. */
-  const loadInitial = useCallback(async () => {
+  /** Initial load: newest MESSAGES_PER_PAGE messages, ascending. Returns them, or null on failure. */
+  const loadInitial = useCallback(async (): Promise<ChatMessage[] | null> => {
     try {
       setIsLoadingMessages(true);
       const response = await api.get(`/api/v1/chatrooms/${chatroomId}/messages`, {
@@ -258,8 +294,10 @@ const ChatroomPage = ({ user }: ChatroomPageProps) => {
         const maxSeq = Math.max(...mapped.map((m) => m.sequenceNumber || 0));
         if (maxSeq > latestSeqRef.current) latestSeqRef.current = maxSeq;
       }
+      return mapped;
     } catch {
       makeToast("error", "Failed to load messages");
+      return null;
     } finally {
       setIsLoadingMessages(false);
     }
@@ -312,14 +350,17 @@ const ChatroomPage = ({ user }: ChatroomPageProps) => {
   }, [chatroomId]);
 
   useEffect(() => {
-    loadInitial();
+    void loadInitial();
     loadPinned();
   }, [loadInitial, loadPinned]);
 
   useEffect(() => {
     if (isFirstLoad.current && !isLoadingMessages && messages.length > 0) {
-      scrollToBottom(false);
       isFirstLoad.current = false;
+      // Opened on a specific message: the jump effect positions the list instead, and
+      // nothing is marked read because the newest messages are not on screen.
+      if (initialJumpRef.current !== null) return;
+      scrollToBottom(false);
       // Mark all as read on first load (we're at the bottom)
       if (socket?.connected && latestSeqRef.current > 0) {
         socket.emit("markRead", { chatroomId, upToSequence: latestSeqRef.current });
@@ -327,13 +368,139 @@ const ChatroomPage = ({ user }: ChatroomPageProps) => {
     }
   }, [isLoadingMessages, messages.length, scrollToBottom, socket, chatroomId]);
 
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
+
+  useEffect(
+    () => () => {
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+      roomSearchAbortRef.current?.abort();
+    },
+    []
+  );
+
+  /** Leave an older page and show the newest messages again. */
+  const returnToLatest = useCallback(
+    async (scroll: boolean): Promise<ChatMessage[] | null> => {
+      detachedRef.current = false;
+      setIsDetached(false);
+      const latest = await loadInitial();
+      if (scroll && latest) {
+        scrollToBottom(false);
+        if (socket?.connected && latestSeqRef.current > 0) {
+          socket.emit("markRead", { chatroomId, upToSequence: latestSeqRef.current });
+        }
+      }
+      return latest;
+    },
+    [loadInitial, scrollToBottom, socket, chatroomId]
+  );
+
+  /**
+   * Bring the message with this sequence number into view and mark it for a moment.
+   * In memory: just scroll. Older than what is loaded: fetch the page around it — joined
+   * onto the loaded history when the two touch, otherwise shown on its own ("detached")
+   * with a way back to the newest messages, so the list never has a silent gap in it.
+   */
+  const jumpToSequence = useCallback(
+    async (seq: number) => {
+      if (!Number.isFinite(seq) || seq <= 0 || jumpLoadingRef.current) return;
+      // Search results replace the list; a jump always lands in the real history
+      setSearchResults(null);
+      setSearchQuery("");
+
+      let loaded = messagesRef.current;
+      if (loaded.some((m) => m.sequenceNumber === seq)) {
+        setJumpTarget(seq);
+        return;
+      }
+
+      jumpLoadingRef.current = true;
+      setIsJumping(true);
+      try {
+        if (detachedRef.current) {
+          // Start again from the newest page so the "does it touch?" test below is about live history
+          const latest = await returnToLatest(false);
+          if (!latest) return;
+          loaded = latest;
+          if (loaded.some((m) => m.sequenceNumber === seq)) {
+            setJumpTarget(seq);
+            return;
+          }
+        }
+        const sequences = loaded.map((m) => m.sequenceNumber || 0).filter((n) => n > 0);
+        const oldest = sequences.length > 0 ? Math.min(...sequences) : 0;
+        const touches = oldest > 0 && seq < oldest && seq + JUMP_CONTEXT_AFTER + 1 >= oldest;
+        const before = touches ? oldest : seq + JUMP_CONTEXT_AFTER + 1;
+        const response = await api.get(`/api/v1/chatrooms/${chatroomId}/messages`, {
+          params: { before, limit: MESSAGES_PER_PAGE },
+        });
+        const { messages: msgs, cursor } = response.data as { messages: RawChatroomMessage[]; cursor: MessagesCursor };
+        const page = msgs.map(mapRawMessage);
+        if (!page.some((m) => m.sequenceNumber === seq)) {
+          makeToast("info", "That message is no longer in this room.");
+          return;
+        }
+        applyCursor(cursor);
+        if (touches) {
+          setMessages((prev) => {
+            const known = new Set(prev.map((m) => m._id));
+            return [...page.filter((m) => !known.has(m._id)), ...prev];
+          });
+        } else {
+          detachedRef.current = true;
+          setIsDetached(true);
+          setShowFAB(true);
+          setMessages(page);
+        }
+        setJumpTarget(seq);
+      } catch (err) {
+        makeToast("error", apiErrorMessage(err, "Couldn't load that message"));
+      } finally {
+        jumpLoadingRef.current = false;
+        setIsJumping(false);
+      }
+    },
+    [chatroomId, returnToLatest]
+  );
+
+  // Once the target is in the list (and the list is the history, not search results): scroll and mark it
+  useEffect(() => {
+    if (jumpTarget === null || isLoadingMessages || searchResults !== null) return;
+    const target = messages.find((m) => m.sequenceNumber === jumpTarget);
+    if (!target) return;
+    setJumpTarget(null);
+    listRef.current?.scrollToMessage(target._id);
+    setHighlightId(target._id);
+    setJumpAnnouncement(`Showing the message from ${target.name}.`);
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = setTimeout(() => {
+      setHighlightId(null);
+      setJumpAnnouncement("");
+    }, HIGHLIGHT_MS);
+  }, [jumpTarget, messages, isLoadingMessages, searchResults]);
+
+  // A jump asked for by navigation (command palette, catch-up, assistant): run it once
+  // history is on screen, then drop it from the history entry so Back/Reload do not repeat it.
+  useEffect(() => {
+    const seq = readJumpTarget(location.state);
+    if (seq === null || isLoadingMessages) return;
+    initialJumpRef.current = null;
+    navigate(location.pathname, { replace: true, state: null });
+    void jumpToSequence(seq);
+  }, [location.state, location.pathname, isLoadingMessages, navigate, jumpToSequence]);
+
   // Scroll meta from MessageList (which owns the scrollable element now):
   // atBottom drives markRead + FAB exactly as the old onScroll handler did;
   // nearTop triggers infinite-scroll-up pagination.
   const handleScrollMeta = useCallback(({ atBottom, nearTop }: ScrollMeta) => {
-    isAtBottomRef.current = atBottom;
-    setShowFAB(!atBottom);
-    if (atBottom) {
+    // The bottom of a detached page is not the newest message: nothing is read, and the
+    // button that leads back to the latest stays up.
+    const atLatest = atBottom && !detachedRef.current;
+    isAtBottomRef.current = atLatest;
+    setShowFAB(!atLatest);
+    if (atLatest) {
       setUnreadCount(0);
       // Emit read receipt for all visible messages when scrolled to bottom
       if (socket?.connected && latestSeqRef.current > 0) {
@@ -345,7 +512,29 @@ const ChatroomPage = ({ user }: ChatroomPageProps) => {
     }
   }, [socket, chatroomId, searchResults, isLoadingMessages, loadOlder]);
 
-  const handleSearch = async (q: string) => {
+  const closeRoomSearch = () => {
+    roomSearchAbortRef.current?.abort();
+    roomSearchAbortRef.current = null;
+    setRoomSearch(null);
+  };
+
+  const handleSearch = async (q: string, mode: SearchMode) => {
+    if (useAiSearch) {
+      roomSearchAbortRef.current?.abort();
+      if (!q) { setRoomSearch(null); return; }
+      const controller = new AbortController();
+      roomSearchAbortRef.current = controller;
+      setRoomSearch({ query: q, requestedMode: mode, loading: true, mode: null, hits: [], error: null });
+      try {
+        const result = await searchRoomMessages({ q, roomId: chatroomId, mode, limit: 30 }, controller.signal);
+        if (controller.signal.aborted) return;
+        setRoomSearch({ query: q, requestedMode: mode, loading: false, mode: result.mode, hits: result.hits, error: null });
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        setRoomSearch({ query: q, requestedMode: mode, loading: false, mode: null, hits: [], error: aiErrorFrom(err) });
+      }
+      return;
+    }
     setSearchQuery(q);
     if (!q) { setSearchResults(null); return; }
     try {
@@ -390,6 +579,15 @@ const ChatroomPage = ({ user }: ChatroomPageProps) => {
       }
 
       const cmid = msg.clientMessageId;
+      if (detachedRef.current) {
+        // An older page is on screen: appending here would put this message straight after
+        // old ones as if nothing lay between. Count it; "Back to latest" loads it.
+        if (msg.userId !== userId) {
+          setUnreadCount((c) => c + 1);
+          if (msg.id) socket.emit("messageDelivered", { messageId: msg.id, chatroomId });
+        }
+        return;
+      }
       setMessages((prev) => {
         // Idempotency: the ack path or a re-registered handler may deliver the
         // same echo twice — never append a message _id we already hold.
@@ -575,6 +773,10 @@ const ChatroomPage = ({ user }: ChatroomPageProps) => {
     const text = newMessage.trim();
     if (!text) return;
 
+    // Sending from an older page: go back to the newest messages first, so the bubble
+    // lands where the message will really be.
+    if (detachedRef.current) await returnToLatest(false);
+
     const clientMessageId = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`;
     const msgMentions = mentions;
 
@@ -614,7 +816,7 @@ const ChatroomPage = ({ user }: ChatroomPageProps) => {
     };
     retryInputsRef.current.set(clientMessageId, input);
     await deliver(clientMessageId, input);
-  }, [newMessage, socket, chatroomId, replyTo, expiresIn, mentions, userId, user, deliver, scrollToBottom]);
+  }, [newMessage, socket, chatroomId, replyTo, expiresIn, mentions, userId, user, deliver, scrollToBottom, returnToLatest]);
 
   /** Tap-to-retry on a failed bubble: same clientMessageId, so the server dedupes any double delivery. */
   const retrySend = useCallback(
@@ -743,7 +945,11 @@ const ChatroomPage = ({ user }: ChatroomPageProps) => {
 
           <div className="flex items-center gap-1">
             {showSearch ? (
-              <MessageSearchBar onSearch={handleSearch} onClose={() => { setShowSearch(false); setSearchResults(null); setSearchQuery(""); }} />
+              <MessageSearchBar
+                modes={searchModes}
+                onSearch={handleSearch}
+                onClose={() => { setShowSearch(false); setSearchResults(null); setSearchQuery(""); closeRoomSearch(); }}
+              />
             ) : (
               <button
                 onClick={() => setShowSearch(true)}
@@ -815,6 +1021,44 @@ const ChatroomPage = ({ user }: ChatroomPageProps) => {
             </div>
           )}
 
+          {isJumping && (
+            <div className="absolute top-2 left-1/2 -translate-x-1/2 z-10">
+              <span className="text-xs text-gray-400 bg-gray-800/80 border border-gray-700/50 px-3 py-1 rounded-full">
+                Finding that message…
+              </span>
+            </div>
+          )}
+
+          {isDetached && !isJumping && searchResults === null && (
+            <div className="absolute top-2 left-1/2 -translate-x-1/2 z-10">
+              <span className="flex items-center gap-2 text-xs text-gray-300 bg-gray-800/90 border border-amber-400/40 pl-3 pr-1 py-1 rounded-full shadow-lg">
+                Viewing older messages
+                <button
+                  type="button"
+                  onClick={() => void returnToLatest(true)}
+                  className="rounded-full bg-violet-600 px-2.5 py-0.5 font-medium text-white hover:bg-violet-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-violet-300"
+                >
+                  Back to latest
+                </button>
+              </span>
+            </div>
+          )}
+
+          {roomSearch && (
+            <RoomSearchResults
+              state={roomSearch}
+              onClose={closeRoomSearch}
+              onJump={(hit) => {
+                closeRoomSearch();
+                void jumpToSequence(hit.sequenceNumber);
+              }}
+            />
+          )}
+
+          <div className="sr-only" role="status" aria-live="polite">
+            {jumpAnnouncement}
+          </div>
+
           {searchResults !== null && (
             <div className="absolute top-2 left-1/2 -translate-x-1/2 z-10">
               <span className="text-xs text-gray-500 bg-gray-800/80 px-3 py-1 rounded-full border border-gray-700/50">
@@ -842,9 +1086,14 @@ const ChatroomPage = ({ user }: ChatroomPageProps) => {
             searchQuery={searchQuery}
             deliveryStatus={deliveryStatus}
             onScrollMeta={handleScrollMeta}
+            highlightedId={highlightId}
           />
 
-          <ScrollToBottomFAB visible={showFAB} unread={unreadCount} onClick={() => scrollToBottom()} />
+          <ScrollToBottomFAB
+            visible={showFAB}
+            unread={unreadCount}
+            onClick={() => (detachedRef.current ? void returnToLatest(true) : scrollToBottom())}
+          />
         </div>
 
         {/* Message input */}
@@ -877,6 +1126,7 @@ const ChatroomPage = ({ user }: ChatroomPageProps) => {
         isOpen={showAI}
         onClose={() => setShowAI(false)}
         onSelectSuggestion={(text: string) => setNewMessage(text)}
+        onJumpToMessage={(sequenceNumber) => void jumpToSequence(sequenceNumber)}
       />
 
       <RoomMembersPanel

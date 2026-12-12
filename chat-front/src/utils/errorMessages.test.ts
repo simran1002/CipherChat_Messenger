@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isRetryableSendError, sendErrorMessage } from "./errorMessages";
+import { aiErrorMessage, isRetryableAiError, isRetryableSendError, sendErrorMessage } from "./errorMessages";
 
 describe("sendErrorMessage", () => {
   it("maps every ack error code to a distinct readable sentence", () => {
@@ -35,5 +35,34 @@ describe("isRetryableSendError", () => {
   it("removes the bubble for refusals a retry cannot fix", () => {
     expect(isRetryableSendError("forbidden")).toBe(false);
     expect(isRetryableSendError("invalid_message")).toBe(false);
+  });
+});
+
+describe("aiErrorMessage", () => {
+  const codes = ["ai_busy", "ai_unavailable", "ai_not_configured", "rate_limited", "embeddings_not_configured"];
+
+  it("maps each AI error code to its own plain-language sentence", () => {
+    const texts = codes.map((c) => aiErrorMessage(c));
+    for (const t of texts) {
+      expect(t).toMatch(/[a-z]/);
+      expect(t).not.toMatch(/_/); // words, never the raw code
+    }
+    expect(new Set(texts).size).toBe(codes.length);
+    expect(aiErrorMessage("ai_busy")).toMatch(/try again/i);
+    expect(aiErrorMessage("ai_not_configured")).toMatch(/administrator/i);
+    expect(aiErrorMessage("embeddings_not_configured")).toMatch(/meaning/i);
+  });
+
+  it("uses the caller's fallback for unknown, missing and prototype-named codes", () => {
+    expect(aiErrorMessage("http_500", "Couldn't answer.")).toBe("Couldn't answer.");
+    expect(aiErrorMessage(undefined)).toMatch(/something went wrong/i);
+    expect(aiErrorMessage("toString", "fallback")).toBe("fallback");
+  });
+
+  it("only calls transient failures retryable", () => {
+    expect(isRetryableAiError("ai_busy")).toBe(true);
+    expect(isRetryableAiError("rate_limited")).toBe(true);
+    expect(isRetryableAiError("ai_not_configured")).toBe(false);
+    expect(isRetryableAiError("forbidden")).toBe(false);
   });
 });
